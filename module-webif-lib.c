@@ -205,6 +205,12 @@ void calculate_nonce(char *nonce, char *result, char *opaque)
 	}
 }
 
+static void md5_update_str(MD5_CTX *ctx, const char *s)
+{
+	if(s && *s)
+		{ MD5_Update(ctx, (const unsigned char *)s, (unsigned int)cs_strlen(s)); }
+}
+
 /* Checks if authentication is correct. Returns -1 if not correct, 1 if correct and 2 if nonce isn't valid anymore.
    Note that authstring will be modified. */
 int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, char *expectednonce, char *opaque)
@@ -218,10 +224,19 @@ int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, c
 	char *uri = "";
 	char *username = "";
 	char *expectedPassword = cfg.http_pwd;
-	char *pch = authstring + 22;
+	char *pch = authstring;
 	char *pch2;
 	char *saveptr1 = NULL;
 	memset(opaque, 0, (MD5_DIGEST_LENGTH * 2) + 1);
+
+	if(strncasecmp(pch, "Authorization:", 14) == 0) { pch += 14; }
+	while(pch[0] == ' ' || pch[0] == '\t') { ++pch; }
+	if(strncasecmp(pch, "Digest", 6) != 0 || (pch[6] != ' ' && pch[6] != '\t'))
+	{
+		cs_log("unauthorized access from %s - invalid credentials", cs_inet_ntoa(addr));
+		return 0;
+	}
+	pch += 7;
 
 	for(pch = strtok_r(pch, ",", &saveptr1); pch; pch = strtok_r(NULL, ",", &saveptr1))
 	{
@@ -270,19 +285,38 @@ int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, c
 	}
 	if(uriok == 1 && streq(username, cfg.http_user))
 	{
-		char A1tmp[3 + cs_strlen(username) + cs_strlen(AUTHREALM) + cs_strlen(expectedPassword)];
 		char A1[(MD5_DIGEST_LENGTH * 2) + 1], A2[(MD5_DIGEST_LENGTH * 2) + 1], A3[(MD5_DIGEST_LENGTH * 2) + 1];
 		uint8_t md5tmp[MD5_DIGEST_LENGTH];
-		snprintf(A1tmp, sizeof(A1tmp), "%s:%s:%s", username, AUTHREALM, expectedPassword);
-		char_to_hex(MD5((uint8_t *)A1tmp, cs_strlen(A1tmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)A1);
+		MD5_CTX ctx;
 
-		char A2tmp[2 + cs_strlen(method) + cs_strlen(uri)];
-		snprintf(A2tmp, sizeof(A2tmp), "%s:%s", method, uri);
-		char_to_hex(MD5((uint8_t *)A2tmp, cs_strlen(A2tmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)A2);
+		MD5_Init(&ctx);
+		md5_update_str(&ctx, username);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, AUTHREALM);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, expectedPassword);
+		MD5_Final(md5tmp, &ctx);
+		char_to_hex(md5tmp, MD5_DIGEST_LENGTH, (uint8_t *)A1);
 
-		char A3tmp[10 + cs_strlen(A1) + cs_strlen(A2) + cs_strlen(authnonce) + cs_strlen(authnc) + cs_strlen(authcnonce)];
-		snprintf(A3tmp, sizeof(A3tmp), "%s:%s:%s:%s:auth:%s", A1, authnonce, authnc, authcnonce, A2);
-		char_to_hex(MD5((uint8_t *)A3tmp, cs_strlen(A3tmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)A3);
+		MD5_Init(&ctx);
+		md5_update_str(&ctx, method);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, uri);
+		MD5_Final(md5tmp, &ctx);
+		char_to_hex(md5tmp, MD5_DIGEST_LENGTH, (uint8_t *)A2);
+
+		MD5_Init(&ctx);
+		md5_update_str(&ctx, A1);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, authnonce);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, authnc);
+		md5_update_str(&ctx, ":");
+		md5_update_str(&ctx, authcnonce);
+		md5_update_str(&ctx, ":auth:");
+		md5_update_str(&ctx, A2);
+		MD5_Final(md5tmp, &ctx);
+		char_to_hex(md5tmp, MD5_DIGEST_LENGTH, (uint8_t *)A3);
 
 		if(strcmp(A3, authresponse) == 0)
 		{
@@ -314,6 +348,49 @@ int32_t webif_write_raw(char *buf, FILE *f, int32_t len)
 		return fwrite(buf, 1, len, f);
 }
 
+bool webif_write_all(const char *buf, FILE *f, size_t len)
+{
+	size_t written = 0;
+	while(written < len)
+	{
+		size_t chunk = len - written;
+		if(chunk > INT32_MAX)
+			{ chunk = INT32_MAX; }
+		errno = 0;
+#ifdef WITH_SSL
+		if(ssl_active)
+		{
+			int ret = SSL_write((SSL *)f, buf + written, (int)chunk);
+			if(ret > 0)
+			{
+				written += (size_t)ret;
+				continue;
+			}
+			int ssl_err = SSL_get_error((SSL *)f, ret);
+			if(ssl_err == SSL_ERROR_SYSCALL && errno == EINTR)
+				{ continue; }
+			return false;
+		}
+		else
+#endif
+		{
+			size_t ret = fwrite(buf + written, 1, chunk, f);
+			if(ret > 0)
+			{
+				written += ret;
+				continue;
+			}
+			if(errno == EINTR)
+			{
+				clearerr(f);
+				continue;
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
 int32_t webif_write(char *buf, FILE *f)
 {
 	return webif_write_raw(buf, f, cs_strlen(buf));
@@ -332,7 +409,7 @@ int32_t webif_read(char *buf, int32_t num, FILE *f)
 		return read(fileno(f), buf, num);
 }
 
-void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime, int32_t cache, int32_t length, char *content, int8_t forcePlain)
+void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime, int32_t cache, int64_t length, char *content, int8_t forcePlain)
 {
 	time_t now;
 	char timebuf[32];
@@ -365,11 +442,11 @@ void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime,
 		{
 			pos += snprintf(pos, sizeof(buf) - (pos - buf), "Cache-Control: public, max-age=7200\r\n");
 		}
-		pos += snprintf(pos, sizeof(buf) - (pos - buf), "Content-Length: %d\r\n", length);
+		pos += snprintf(pos, sizeof(buf) - (pos - buf), "Content-Length: %" PRId64 "\r\n", length);
 		pos += snprintf(pos, sizeof(buf) - (pos - buf), "Last-Modified: %s\r\n", timebuf);
 		if(content)
 		{
-			uint32_t checksum = (uint32_t)crc32(0L, (uint8_t *)content, length);
+			uint32_t checksum = (uint32_t)crc32(0L, (uint8_t *)content, (uint32_t)length);
 			pos += snprintf(pos, sizeof(buf) - (pos - buf), "ETag: \"%u\"\r\n", checksum == 0 ? 1 : checksum);
 		}
 	}
