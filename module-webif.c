@@ -68,10 +68,52 @@ static uint8_t useLocal = 1;
 
 static int8_t httpthread_running = 0;
 static pthread_t httpthread;
-static int32_t sock;
+static int32_t sock = -1;
 #define WEBIF_MAX_WORKERS 64
+#define WEBIF_MAX_KEEPALIVE_REQS 100
+#define WEBIF_MAX_AUTH_FAILS_PER_CONN 2
+#define WEBIF_SHUTDOWN_WAIT_MS 15000
+#define WEBIF_DYNDNS_CACHE_SECS 60
 static pthread_mutex_t webif_worker_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t webif_worker_cond = PTHREAD_COND_INITIALIZER;
 static int32_t webif_active_workers = 0;
+static pthread_mutex_t webif_dyndns_lock = PTHREAD_MUTEX_INITIALIZER;
+static time_t webif_dyndns_last_resolve = 0;
+static char webif_locale_decpoint[2] = ".";
+
+static time_t webif_dyndns_now(void)
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec ts;
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		{ return ts.tv_sec; }
+#endif
+	return time((time_t *)0);
+}
+
+static void webif_dyndns_invalidate(void)
+{
+	SAFE_MUTEX_LOCK(&webif_dyndns_lock);
+	webif_dyndns_last_resolve = 0;
+	SAFE_MUTEX_UNLOCK(&webif_dyndns_lock);
+}
+
+static void webif_apply_locale(void)
+{
+	char decbuf[16];
+	if(cfg.http_locale && cfg.http_locale[0])
+	{
+		setlocale(LC_NUMERIC, cfg.http_locale);
+		snprintf(decbuf, sizeof(decbuf), "%.1f", 0.0);
+		webif_locale_decpoint[0] = strchr(decbuf, ',') ? ',' : '.';
+	}
+	else
+	{
+		setlocale(LC_NUMERIC, "C");
+		webif_locale_decpoint[0] = '.';
+	}
+	webif_locale_decpoint[1] = '\0';
+}
 
 static int8_t webif_worker_acquire(void)
 {
@@ -91,6 +133,8 @@ static void webif_worker_release(void)
 	SAFE_MUTEX_LOCK(&webif_worker_lock);
 	if(webif_active_workers > 0)
 		{ webif_active_workers--; }
+	if(webif_active_workers == 0)
+		{ SAFE_COND_BROADCAST(&webif_worker_cond); }
 	SAFE_MUTEX_UNLOCK(&webif_worker_lock);
 }
 enum refreshtypes { REFR_ACCOUNTS, REFR_READERS, REFR_CLIENTS, REFR_SERVER, REFR_ANTICASC, REFR_SERVICES };
@@ -328,11 +372,13 @@ static void cacheex_clear_all_stats(void)
 		account = account->next;
 	}
 	struct s_client *cl;
+	cs_readlock(__func__, &clientlist_lock);
 	for(cl = first_client->next; cl ; cl = cl->next)
 	{
 		cacheex_clear_client_stats(cl);
 		ll_clear_data(cl->ll_cacheex_stats);
 	}
+	cs_readunlock(__func__, &clientlist_lock);
 	cacheex_clear_client_stats(first_client);
 }
 #endif
@@ -559,6 +605,7 @@ static void refresh_oscam(enum refreshtypes refreshtype)
 		ac_init_stat();
 		struct s_client *cl;
 		struct s_auth *account;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->typ == 'c' && (account = cl->account))
@@ -566,6 +613,7 @@ static void refresh_oscam(enum refreshtypes refreshtype)
 				cl->ac_limit   = (account->ac_users * 100 + 80) * cfg.ac_stime;
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 		break;
 #endif
 	default:
@@ -766,17 +814,17 @@ static char *send_oscam_config_global(struct templatevars *vars, struct uriparam
 	tpl_printf(vars, TPLADD, "TMP", "NETPRIO%d", cfg.netprio);
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 
-	tpl_printf(vars, TPLADD, "PIDFILE", "%s", ESTR(cfg.pidfile));
+	tpl_printf(vars, TPLADD, "PIDFILE", "%s", xml_encode(vars, ESTR(cfg.pidfile)));
 
 
-	if(cfg.usrfile != NULL) { tpl_addVar(vars, TPLADD, "USERFILE", cfg.usrfile); }
+	if(cfg.usrfile != NULL) { tpl_addVar(vars, TPLADD, "USERFILE", xml_encode(vars, cfg.usrfile)); }
 	if(cfg.disableuserfile == 0) { tpl_addVar(vars, TPLADD, "DISABLEUSERFILECHECKED", "checked"); }
 	if(cfg.usrfileflag == 1) { tpl_addVar(vars, TPLADD, "USERFILEFLAGCHECKED", "selected"); }
-	if(cfg.mailfile != NULL) { tpl_addVar(vars, TPLADD, "MAILFILE", cfg.mailfile); }
+	if(cfg.mailfile != NULL) { tpl_addVar(vars, TPLADD, "MAILFILE", xml_encode(vars, cfg.mailfile)); }
 	if(cfg.disablemail == 0) { tpl_addVar(vars, TPLADD, "DISABLEMAILCHECKED", "checked"); }
 
 	char *value = mk_t_logfile();
-	tpl_addVar(vars, TPLADD, "LOGFILE", value);
+	tpl_addVar(vars, TPLADD, "LOGFILE", xml_encode(vars, value));
 	free_mk_t(value);
 	if(cfg.disablelog == 0) { tpl_addVar(vars, TPLADD, "DISABLELOGCHECKED", "checked"); }
 	tpl_printf(vars, TPLADD, "MAXLOGSIZE", "%d", cfg.max_log_size);
@@ -784,11 +832,11 @@ static char *send_oscam_config_global(struct templatevars *vars, struct uriparam
 	tpl_addVar(vars, TPLADD, "LOGDUPSCHECKED", (cfg.logduplicatelines == 1) ? "checked" : "");
 	tpl_printf(vars, TPLADD, "INITIALDEBUGLEVEL", "%u", cfg.initial_debuglevel);
 
-	if(cfg.cwlogdir != NULL) { tpl_addVar(vars, TPLADD, "CWLOGDIR", cfg.cwlogdir); }
-	if(cfg.emmlogdir != NULL) { tpl_addVar(vars, TPLADD, "EMMLOGDIR", cfg.emmlogdir); }
-	tpl_addVar(vars, TPLADD, "ECMFMT", cfg.ecmfmt);
+	if(cfg.cwlogdir != NULL) { tpl_addVar(vars, TPLADD, "CWLOGDIR", xml_encode(vars, cfg.cwlogdir)); }
+	if(cfg.emmlogdir != NULL) { tpl_addVar(vars, TPLADD, "EMMLOGDIR", xml_encode(vars, cfg.emmlogdir)); }
+	tpl_addVar(vars, TPLADD, "ECMFMT", xml_encode(vars, cfg.ecmfmt));
 	tpl_printf(vars, TPLADD, "LOGHISTORYLINES", "%u", cfg.loghistorylines);
-	if(cfg.sysloghost != NULL) { tpl_addVar(vars, TPLADD, "SYSLOGHOST", cfg.sysloghost); }
+	if(cfg.sysloghost != NULL) { tpl_addVar(vars, TPLADD, "SYSLOGHOST", xml_encode(vars, cfg.sysloghost)); }
 	tpl_printf(vars, TPLADD, "SYSLOGPORT", "%u", cfg.syslogport);
 
 
@@ -927,7 +975,7 @@ static char *send_oscam_config_loadbalancer(struct templatevars *vars, struct ur
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 
 	tpl_printf(vars, TPLADD, "LBSAVE", "%d", cfg.lb_save);
-	if(cfg.lb_savepath) { tpl_addVar(vars, TPLADD, "LBSAVEPATH", cfg.lb_savepath); }
+	if(cfg.lb_savepath) { tpl_addVar(vars, TPLADD, "LBSAVEPATH", xml_encode(vars, cfg.lb_savepath)); }
 
 	tpl_printf(vars, TPLADD, "LBNBESTREADERS", "%d", cfg.lb_nbest_readers);
 	char *value = mk_t_caidvaluetab(&cfg.lb_nbest_readers_tab);
@@ -1361,7 +1409,7 @@ static char *send_oscam_config_gbox(struct templatevars *vars, struct uriparams 
 	if(cfg.log_hello == 1)  { tpl_addVar(vars, TPLADD, "GBOXLOGHELLO", "checked"); }
 	if(cfg.gsms_dis == 1)  { tpl_addVar(vars, TPLADD, "GBOXGSMSDISABLE", "checked"); }
 	if(cfg.dis_attack_txt == 1)  { tpl_addVar(vars, TPLADD, "GBOXDISATTACKTXT", "checked"); }
-	if(cfg.gbox_tmp_dir != NULL) { tpl_addVar(vars, TPLADD, "GBOXTMPDIR", cfg.gbox_tmp_dir); }
+	if(cfg.gbox_tmp_dir != NULL) { tpl_addVar(vars, TPLADD, "GBOXTMPDIR", xml_encode(vars, cfg.gbox_tmp_dir)); }
 	char *value1 = mk_t_gbox_proxy_card();
 	tpl_addVar(vars, TPLAPPEND, "GBOXPROXYCARD", value1);
 	free_mk_t(value1);
@@ -1389,7 +1437,7 @@ static char *send_oscam_config_gbox(struct templatevars *vars, struct uriparams 
 	char *gmsg_dest_peers = mk_t_gbox_dest_peers();
 	tpl_addVar(vars, TPLADD, "GBOXMSGDESTPEERS", gmsg_dest_peers);
 	free_mk_t(gmsg_dest_peers);
-	tpl_addVar(vars, TPLADD, "GBOXMSGTXT", cfg.gbox_msg_txt);
+	tpl_addVar(vars, TPLADD, "GBOXMSGTXT", xml_encode(vars, cfg.gbox_msg_txt));
 
 	return tpl_getTpl(vars, "CONFIGGBOX");
 }
@@ -1447,18 +1495,18 @@ static char *send_oscam_config_streamrelay(struct templatevars *vars, struct uri
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 	tpl_printf(vars, TPLADD, "STREAM_RELAY_PORT", "%d", cfg.stream_relay_port);
 	if(cfg.stream_relay_user)
-		{ tpl_printf(vars, TPLADD, "STREAM_RELAY_USER", "%s", cfg.stream_relay_user); }
+		{ tpl_printf(vars, TPLADD, "STREAM_RELAY_USER", "%s", xml_encode(vars, cfg.stream_relay_user)); }
 	value = mk_t_caidtab(&cfg.stream_relay_ctab);
 	tpl_addVar(vars, TPLADD, "STREAM_RELAY_CTAB", value);
 	free_mk_t(value);
 
-	tpl_printf(vars, TPLADD, "STREAM_SOURCE_HOST", "%s", cfg.stream_source_host);
+	tpl_printf(vars, TPLADD, "STREAM_SOURCE_HOST", "%s", xml_encode(vars, cfg.stream_source_host));
 	tpl_addVar(vars, TPLADD, "STREAM_CLIENT_SOURCE_HOST", (cfg.stream_client_source_host == 1) ? "checked" : "");
 	tpl_printf(vars, TPLADD, "STREAM_SOURCE_PORT", "%d", cfg.stream_source_port);
 	if(cfg.stream_source_auth_user)
-		{ tpl_printf(vars, TPLADD, "STREAM_SOURCE_AUTH_USER", "%s", cfg.stream_source_auth_user); }
+		{ tpl_printf(vars, TPLADD, "STREAM_SOURCE_AUTH_USER", "%s", xml_encode(vars, cfg.stream_source_auth_user)); }
 	if(cfg.stream_source_auth_password)
-		{ tpl_printf(vars, TPLADD, "STREAM_SOURCE_AUTH_PASSWORD", "%s", cfg.stream_source_auth_password); }
+		{ tpl_printf(vars, TPLADD, "STREAM_SOURCE_AUTH_PASSWORD", "%s", xml_encode(vars, cfg.stream_source_auth_password)); }
 
 	tpl_printf(vars, TPLADD, "STREAM_RELAY_BUFFER_TIME", "%d", cfg.stream_relay_buffer_time);
 	tpl_printf(vars, TPLADD, "STREAM_RELAY_RECONNECT_COUNT", "%d", cfg.stream_relay_reconnect_count);
@@ -1596,18 +1644,30 @@ static bool is_ext(const char *path, const char *ext)
 static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams *params)
 {
 	int32_t i;
+	bool saving = (strcmp(getParam(params, "action"), "execute") == 0 && !cfg.http_readonly);
+	char *prev_locale = (saving && cfg.http_locale) ? cs_strdup(cfg.http_locale) : NULL;
 
 	setActiveSubMenu(vars, MNU_CFG_WEBIF);
 
 	webif_save_config("webif", vars, params);
 
+	if(saving)
+	{
+		bool locale_changed = ((prev_locale == NULL) != (cfg.http_locale == NULL)) ||
+			(prev_locale && cfg.http_locale && strcmp(prev_locale, cfg.http_locale) != 0);
+		if(locale_changed)
+			{ webif_apply_locale(); }
+		webif_dyndns_invalidate();
+	}
+	NULLFREE(prev_locale);
+
 	tpl_printf(vars, TPLADD, "HTTPPORT", "%s%d", cfg.http_use_ssl ? "+" : "", cfg.http_port);
 	if(IP_ISSET(cfg.http_srvip))
 		{ tpl_addVar(vars, TPLAPPEND, "SERVERIP", cs_inet_ntoa(cfg.http_srvip)); }
 
-	tpl_addVar(vars, TPLADD, "HTTPUSER", cfg.http_user);
-	tpl_addVar(vars, TPLADD, "HTTPPASSWORD", cfg.http_pwd);
-	tpl_addVar(vars, TPLADD, "HTTPOSCAMLABEL", cfg.http_oscam_label);
+	tpl_addVar(vars, TPLADD, "HTTPUSER", xml_encode(vars, cfg.http_user));
+	tpl_addVar(vars, TPLADD, "HTTPPASSWORD", xml_encode(vars, cfg.http_pwd));
+	tpl_addVar(vars, TPLADD, "HTTPOSCAMLABEL", xml_encode(vars, cfg.http_oscam_label));
 
 	// css style selector
 	tpl_printf(vars, TPLADD, "CSSOPTIONS", "\t\t\t\t\t\t<option value=\"\"%s>embedded</option>\n",
@@ -1618,10 +1678,13 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 		char path[255];
 		tpl_getFilePathInSubdir(cfg.http_tpl, "", "style", ".css", path, 255);
 		if(file_exists(path))
+		{
+			const char *enc_path = xml_encode(vars, path);
 			tpl_printf(vars, TPLAPPEND, "CSSOPTIONS", "\t\t\t\t\t\t<option value=\"%s\"%s>%s (template)</option>\n",
-					path,
+					enc_path,
 					cfg.http_css && strstr(cfg.http_css, path) ? " selected" : "",
-					path);
+					enc_path);
+		}
 	}
 
 	struct dirent **namelist;
@@ -1629,15 +1692,17 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 
 	if( count >= 0 )
 	{
+		const char *enc_confdir = xml_encode(vars, cs_confdir);
 		for( i = 0 ; i < count; i++ )
 		{
 			if(is_ext(namelist[i]->d_name, ".css"))
 			{
+				const char *enc_dname = xml_encode(vars, namelist[i]->d_name);
 				tpl_printf(vars, TPLAPPEND, "CSSOPTIONS", "\t\t\t\t\t\t<option value=\"%s%s\"%s>%s%s</option>\n",
-						cs_confdir,
-						namelist[i]->d_name,
+						enc_confdir,
+						enc_dname,
 						cfg.http_css && strstr(cfg.http_css, namelist[i]->d_name) ? " selected" : "",
-						cs_confdir, namelist[i]->d_name);
+						enc_confdir, enc_dname);
 			}
 			free( namelist[i] );
 		}
@@ -1647,25 +1712,25 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 	if(cfg.http_prepend_embedded_css)
 		{ tpl_addVar(vars, TPLADD, "HTTPPREPENDEMBEDDEDCSS", "checked"); }
 
-	tpl_addVar(vars, TPLADD, "HTTPHELPLANG", cfg.http_help_lang);
-	tpl_addVar(vars, TPLADD, "HTTPLOCALE", cfg.http_locale);
+	tpl_addVar(vars, TPLADD, "HTTPHELPLANG", xml_encode(vars, cfg.http_help_lang));
+	tpl_addVar(vars, TPLADD, "HTTPLOCALE", xml_encode(vars, cfg.http_locale));
 	tpl_printf(vars, TPLADD, "HTTPEMMUCLEAN", "%d", cfg.http_emmu_clean);
 	tpl_printf(vars, TPLADD, "HTTPEMMSCLEAN", "%d", cfg.http_emms_clean);
 	tpl_printf(vars, TPLADD, "HTTPEMMGCLEAN", "%d", cfg.http_emmg_clean);
 	tpl_printf(vars, TPLADD, "HTTPREFRESH", "%d", cfg.http_refresh);
 	tpl_printf(vars, TPLADD, "HTTPMAXREQUESTSIZE", "%d", cfg.http_max_request_size);
 	tpl_printf(vars, TPLADD, "HTTPPOLLREFRESH", "%d", cfg.poll_refresh);
-	tpl_addVar(vars, TPLADD, "HTTPTPL", cfg.http_tpl);
-	tpl_addVar(vars, TPLADD, "HTTPPICONPATH", cfg.http_piconpath);
-	tpl_addVar(vars, TPLADD, "HTTPSCRIPT", cfg.http_script);
-	tpl_addVar(vars, TPLADD, "HTTPJSCRIPT", cfg.http_jscript);
+	tpl_addVar(vars, TPLADD, "HTTPTPL", xml_encode(vars, cfg.http_tpl));
+	tpl_addVar(vars, TPLADD, "HTTPPICONPATH", xml_encode(vars, cfg.http_piconpath));
+	tpl_addVar(vars, TPLADD, "HTTPSCRIPT", xml_encode(vars, cfg.http_script));
+	tpl_addVar(vars, TPLADD, "HTTPJSCRIPT", xml_encode(vars, cfg.http_jscript));
 #ifndef WEBIF_JQUERY
-	tpl_addVar(vars, TPLADD, "HTTPEXTERNJQUERY", cfg.http_extern_jquery);
+	tpl_addVar(vars, TPLADD, "HTTPEXTERNJQUERY", xml_encode(vars, cfg.http_extern_jquery));
 #endif
 	tpl_printf(vars, TPLADD, "HTTPPICONSIZE", "%d", cfg.http_picon_size);
 
 	if(cfg.http_hide_idle_clients > 0) { tpl_addVar(vars, TPLADD, "CHECKED", "checked"); }
-	tpl_addVar(vars, TPLADD, "HTTPHIDETYPE", cfg.http_hide_type);
+	tpl_addVar(vars, TPLADD, "HTTPHIDETYPE", xml_encode(vars, cfg.http_hide_type));
 	if(cfg.http_status_log > 0) { tpl_addVar(vars, TPLADD, "SHOWLOGCHECKED", "checked"); }
 	if(cfg.http_showpicons > 0) { tpl_addVar(vars, TPLADD, "SHOWPICONSCHECKED", "checked"); }
 	if(cfg.http_showmeminfo > 0) { tpl_addVar(vars, TPLADD, "SHOWMEMINFOCHECKED", "checked"); }
@@ -1684,7 +1749,7 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 		if(cfg.http_dyndns[i][0])
 		{
 			tpl_addVar(vars, TPLAPPEND, "HTTPDYNDNS", i > 0 ? "," : "");
-			tpl_addVar(vars, TPLAPPEND, "HTTPDYNDNS", (char *)cfg.http_dyndns[i]);
+			tpl_addVar(vars, TPLAPPEND, "HTTPDYNDNS", xml_encode(vars, (char *)cfg.http_dyndns[i]));
 		}
 	}
 
@@ -1694,7 +1759,7 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 
 
 #ifdef WITH_SSL
-	if(cfg.http_cert != NULL) { tpl_addVar(vars, TPLADD, "HTTPCERT", cfg.http_cert); }
+	if(cfg.http_cert != NULL) { tpl_addVar(vars, TPLADD, "HTTPCERT", xml_encode(vars, cfg.http_cert)); }
 	tpl_addVar(vars, TPLADD, "HTTPFORCESECUREMODESELECT", (cfg.https_force_secure_mode == 1) ? "checked" : "");
 	tpl_addVar(vars, TPLADD, "HTTPAUTOCREATECERTSELECT", (cfg.https_auto_create_cert == 1) ? "checked" : "");
 #endif
@@ -1719,7 +1784,7 @@ static char *send_oscam_config_lcd(struct templatevars *vars, struct uriparams *
 	tpl_addVar(vars, TPLADD, "ENABLELCDSELECTED", (cfg.enablelcd == 1) ? "checked" : "");
 
 	if(cfg.lcd_output_path != NULL)
-		{ tpl_addVar(vars, TPLADD, "LCDOUTPUTPATH", cfg.lcd_output_path); }
+		{ tpl_addVar(vars, TPLADD, "LCDOUTPUTPATH", xml_encode(vars, cfg.lcd_output_path)); }
 
 	tpl_addVar(vars, TPLADD, "LCDHIDEIDLE", (cfg.lcd_hide_idle == 1) ? "checked" : "");
 
@@ -1875,7 +1940,7 @@ static char *send_oscam_config_anticasc(struct templatevars *vars, struct uripar
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 
 	if(cfg.ac_logfile)
-		{ tpl_addVar(vars, TPLADD, "ACLOGFILE", cfg.ac_logfile); }
+		{ tpl_addVar(vars, TPLADD, "ACLOGFILE", xml_encode(vars, cfg.ac_logfile)); }
 	tpl_printf(vars, TPLADD, "FAKEDELAY", "%d", cfg.ac_fakedelay);
 	tpl_printf(vars, TPLADD, "DENYSAMPLES", "%d", cfg.ac_denysamples);
 
@@ -1998,19 +2063,19 @@ static void clear_rdr_stats(struct s_reader *rdr)
 static void clear_all_rdr_stats(void)
 {
 	struct s_reader *rdr;
+	cs_readlock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 	{
 		clear_rdr_stats(rdr);
 	}
+	cs_readunlock(__func__, &readerlist_lock);
 }
 
-#ifdef CS_CACHEEX_AIO
 static inline const char *webif_encode_value(struct templatevars *vars, const char *val, int32_t apicall)
 {
 	return (apicall == 2) ? json_encode(vars, val) : xml_encode(vars, val);
 }
-#endif
 
 static char *send_oscam_reader(struct templatevars *vars, struct uriparams *params, int32_t apicall)
 {
@@ -2142,6 +2207,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 		}
 	}
 
+	cs_readlock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 
 	if(!apicall)
@@ -2197,8 +2263,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 #ifdef MODULE_GBOX
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "LASTGSMS", "");
-				tpl_addVar(vars, TPLADD, "LASTGSMS", rdr->last_gsms);
+				tpl_addVar(vars, TPLADD, "LASTGSMS", webif_encode_value(vars, rdr->last_gsms, apicall));
 			}
 #endif
 			if(apicall)
@@ -2456,6 +2521,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 			}
 		}
 	}
+	cs_readunlock(__func__, &readerlist_lock);
 
 	tpl_printf(vars, TPLADD, "TOTAL_READERS", "%d", total_readers);
 	tpl_printf(vars, TPLADD, "TOTAL_DISABLED_READERS", "%d", disabled_readers);
@@ -2552,7 +2618,9 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 		reader_ = newrdr->label;
 		reader_set_defaults(newrdr);
 		newrdr->enable = 0; // do not start the reader because must configured before
+		cs_writelock(__func__, &readerlist_lock);
 		ll_append(configured_readers, newrdr);
+		cs_writeunlock(__func__, &readerlist_lock);
 		tpl_addMsg(vars, "New Reader has been added with default settings");
 	}
 	else if(strcmp(getParam(params, "action"), "Save") == 0)
@@ -2633,10 +2701,10 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 		{ tpl_printf(vars, TPLAPPEND, "NCD_KEY", "%02X", rdr->ncd_key[i]); }
 
 	// Pincode
-	tpl_addVar(vars, TPLADD, "PINCODE", rdr->pincode);
+	tpl_addVar(vars, TPLADD, "PINCODE", xml_encode(vars, rdr->pincode));
 
 	// Emmfile Path
-	if(rdr->emmfile) { tpl_addVar(vars, TPLADD, "EMMFILE", (char *)rdr->emmfile); }
+	if(rdr->emmfile) { tpl_addVar(vars, TPLADD, "EMMFILE", xml_encode(vars, (char *)rdr->emmfile)); }
 
 	// Inactivity timeout
 	tpl_printf(vars, TPLADD, "INACTIVITYTIMEOUT", "%d", rdr->tcp_ito);
@@ -3415,17 +3483,17 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 		}
 	if(rdr->gbox_gsms_peer)
 		{
-			tpl_printf(vars, TPLADD, "LASTGSMS", "%s", rdr->last_gsms);
+			tpl_addVar(vars, TPLADD, "LASTGSMS", xml_encode(vars, rdr->last_gsms));
 			tpl_printf(vars, TPLADD, "GBOXGSMSPEER", "%04X", rdr->gbox_gsms_peer);
 		}
 #endif
 
 #ifdef READER_DRECAS
-	tpl_addVar(vars, TPLADD, "STMKEYS", rdr->stmkeys);
+	tpl_addVar(vars, TPLADD, "STMKEYS", xml_encode(vars, rdr->stmkeys));
 #endif
 
 #if defined(READER_DRE) || defined(READER_DRECAS)
-	tpl_addVar(vars, TPLADD, "USERSCRIPT", rdr->userscript);
+	tpl_addVar(vars, TPLADD, "USERSCRIPT", xml_encode(vars, rdr->userscript));
 #endif
 
 #ifdef WITH_EMU
@@ -3726,6 +3794,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 	if(rdr->lb_stat)
 	{
 		int32_t statsize;
+		cs_readlock(__func__, &rdr->lb_stat_lock);
 		// @todo alno: sort by click, 0=ascending, 1=descending (maybe two buttons or reverse on second click)
 		READER_STAT **statarray = get_sorted_stat_copy(rdr, 0, &statsize);
 		char channame[CS_SERVICENAME_SIZE];
@@ -3817,6 +3886,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 				}
 			}
 		}
+		cs_readunlock(__func__, &rdr->lb_stat_lock);
 		NULLFREE(statarray);
 	}
 	else
@@ -4407,8 +4477,10 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 		struct cc_data *cc = cl->cc;
 		if(cc && *cc->remote_version && *cc->remote_build)
 		{
-			tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (%s-%s)", proto, cc->remote_version, cc->remote_build);
-			tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s (%s-%s)", proto, cc->remote_version, cc->remote_build);
+			const char *enc_ver = webif_encode_value(vars, cc->remote_version, apicall);
+			const char *enc_bld = webif_encode_value(vars, cc->remote_build, apicall);
+			tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (%s-%s)", proto, enc_ver, enc_bld);
+			tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s (%s-%s)", proto, enc_ver, enc_bld);
 			if(cccam_client_multics_mode(cl))
 			{
 				tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "Multics, revision r%d", cc->multics_version[0] | (cc->multics_version[1] << 8));
@@ -4451,7 +4523,7 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 #endif
 #endif
 #ifdef MODULE_CCCAM
-					tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", cc->extended_mode ? cc->remote_oscam : "");
+					tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : "");
 #endif
 #ifdef CS_CACHEEX_AIO
 #if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
@@ -4501,8 +4573,8 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 							if (!apicall)
 							{
 								tpl_addVar(vars, TPLADD, "CCA", (char *)picon_proto);
-								tpl_addVar(vars, TPLADD, "CCB", cc->remote_version);
-								tpl_addVar(vars, TPLADD, "CCC", cc->remote_build);
+								tpl_addVar(vars, TPLADD, "CCB", xml_encode(vars, cc->remote_version));
+								tpl_addVar(vars, TPLADD, "CCC", xml_encode(vars, cc->remote_build));
 #ifdef CS_CACHEEX_AIO
 #if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
 								if(cl->reader && cl->reader->cacheex.feature_bitfield)
@@ -4537,7 +4609,7 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 								{
 #endif
 #endif
-									tpl_addVar(vars, TPLADD, "CCD", cc->extended_mode ? cc->remote_oscam : "");
+									tpl_addVar(vars, TPLADD, "CCD", cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : "");
 #ifdef CS_CACHEEX_AIO
 #if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
 								}
@@ -4547,7 +4619,7 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 							}
 							else
 							{
-								tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s_%s",(char *)picon_proto, cc->remote_version, cc->remote_build);
+								tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s_%s", (char *)picon_proto, enc_ver, enc_bld);
 							}
 						}
 						else
@@ -4561,12 +4633,12 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 								{
 									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s] missing icon: IC_%s_%s_%s.tpl",
 										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-										webif_encode_value(vars, cl->reader->cacheex.aio_version, apicall), picon_proto, cc->remote_version, cc->remote_build);
+										webif_encode_value(vars, cl->reader->cacheex.aio_version, apicall), picon_proto, enc_ver, enc_bld);
 								}
 								else if(cl->reader->cacheex.feature_bitfield)
 								{
 									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, cc->remote_version, cc->remote_build);
+										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, enc_ver, enc_bld);
 								}
 							}
 							else if(cl->account && cl->account->cacheex.feature_bitfield)
@@ -4575,12 +4647,12 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 								{
 									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s] missing icon: IC_%s_%s_%s.tpl",
 										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-										webif_encode_value(vars, cl->account->cacheex.aio_version, apicall), picon_proto, cc->remote_version, cc->remote_build);
+										webif_encode_value(vars, cl->account->cacheex.aio_version, apicall), picon_proto, enc_ver, enc_bld);
 								}
 								else if(cl->account->cacheex.feature_bitfield)
 								{
 									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, cc->remote_version, cc->remote_build);
+										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, enc_ver, enc_bld);
 								}
 							}
 							else
@@ -4589,7 +4661,7 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 #endif
 #ifdef MODULE_CCCAM
 							tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s missing icon: IC_%s_%s_%s.tpl",
-								cc->extended_mode ? cc->remote_oscam : "", picon_proto, cc->remote_version, cc->remote_build);
+								cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : "", picon_proto, enc_ver, enc_bld);
 #ifdef CS_CACHEEX_AIO
 #if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
 							}
@@ -4696,10 +4768,11 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 #ifdef HAVE_DVBAPI
 	if(streq(proto, "dvbapi") && cl->typ == 'c' && strcmp(dvbapi_get_client_name(), ""))
 	{
+		const char *enc_dvbname = webif_encode_value(vars, dvbapi_get_client_name(), apicall);
 		if (!apicall)
-			tpl_printf(vars, TPLADD, "CLIENTPROTO", "<A HREF=\"#\" CLASS=\"tooltip\">%s<SPAN>client: %s<BR>protocol version: %d</SPAN></A>", proto, dvbapi_get_client_name(), dvbapi_get_client_proto_version());
+			tpl_printf(vars, TPLADD, "CLIENTPROTO", "<A HREF=\"#\" CLASS=\"tooltip\">%s<SPAN>client: %s<BR>protocol version: %d</SPAN></A>", proto, enc_dvbname, dvbapi_get_client_proto_version());
 		else
-			tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (client: %s, protocol version: %d)", proto, dvbapi_get_client_name(), dvbapi_get_client_proto_version());
+			tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (client: %s, protocol version: %d)", proto, enc_dvbname, dvbapi_get_client_proto_version());
 		tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s", proto);
 		return;
 	}
@@ -4962,6 +5035,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 		isactive = 0;
 		int16_t nrclients = 0;
 		struct s_client *latestclient = NULL;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->account && !strcmp(cl->account->usr, account->usr))
@@ -5102,6 +5176,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 		if(latestclient != NULL){
 			n_request = latestclient->n_request[0];
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 
 		tpl_addVar(vars, TPLADD, "EXPIREVIEW", expdate_set ? "" : "exp");
 		tpl_addVar(vars, TPLADD, "GRPVIEW", grp_set ? "" : "grp");
@@ -5424,18 +5499,18 @@ static void print_cards(struct templatevars *vars, struct uriparams *params, str
 		// set previous Link if needed
 		if(offset >= ENTITLEMENT_PAGE_SIZE)
 		{
-			tpl_printf(vars, TPLAPPEND, "CONTROLS", "<A HREF=\"entitlements.html?offset=%d&globallist=%s&amp;label=%s\"> << PREVIOUS < </A>",
+			tpl_printf(vars, TPLAPPEND, "CONTROLS", "<A HREF=\"entitlements.html?offset=%d&amp;globallist=%d&amp;label=%s\"> << PREVIOUS < </A>",
 					offset - ENTITLEMENT_PAGE_SIZE,
-					getParam(params, "globallist"),
+					show_global_list ? 1 : 0,
 					urlencode(vars, getParam(params, "label")));
 		}
 
 		// set next link if needed
 		if(cardsize > count && offset < cardsize)
 		{
-			tpl_printf(vars, TPLAPPEND, "CONTROLS", "<A HREF=\"entitlements.html?offset=%d&globallist=%s&amp;label=%s\"> > NEXT >> </A>",
+			tpl_printf(vars, TPLAPPEND, "CONTROLS", "<A HREF=\"entitlements.html?offset=%d&amp;globallist=%d&amp;label=%s\"> > NEXT >> </A>",
 					offset + ENTITLEMENT_PAGE_SIZE,
-					getParam(params, "globallist"),
+					show_global_list ? 1 : 0,
 					urlencode(vars, getParam(params, "label")));
 		}
 
@@ -5506,17 +5581,24 @@ static char *send_oscam_entitlement(struct templatevars *vars, struct uriparams 
 			{
 				int32_t i;
 				LLIST **sharelist = get_and_lock_sharelist();
-				LLIST *sharelist2 = ll_create("web-sharelist");
-				for(i = 0; i < CAID_KEY; i++)
+				if(sharelist)
 				{
-					if(sharelist[i])
-						{ ll_putall(sharelist2, sharelist[i]); }
+					LLIST *sharelist2 = ll_create("web-sharelist");
+					for(i = 0; i < CAID_KEY; i++)
+					{
+						if(sharelist[i])
+							{ ll_putall(sharelist2, sharelist[i]); }
+					}
+					struct cc_card **cardarray = get_sorted_card_copy(sharelist2, 0, &cardsize);
+					ll_destroy(&sharelist2);
+					print_cards(vars, params, cardarray, cardsize, 1, NULL, offset, apicall);
+					unlock_sharelist();
+					NULLFREE(cardarray);
 				}
-				unlock_sharelist();
-				struct cc_card **cardarray = get_sorted_card_copy(sharelist2, 0, &cardsize);
-				ll_destroy(&sharelist2);
-				print_cards(vars, params, cardarray, cardsize, 1, NULL, offset, apicall);
-				NULLFREE(cardarray);
+				else
+				{
+					unlock_sharelist();
+				}
 			}
 			else
 #endif
@@ -5525,8 +5607,10 @@ static char *send_oscam_entitlement(struct templatevars *vars, struct uriparams 
 				struct cc_data *rcc = (rc) ? rc->cc : NULL;
 				if(rcc && rcc->cards)
 				{
+					cs_readlock(__func__, &rcc->cards_busy);
 					struct cc_card **cardarray = get_sorted_card_copy(rcc->cards, 0, &cardsize);
 					print_cards(vars, params, cardarray, cardsize, 0, rdr, offset, apicall);
+					cs_readunlock(__func__, &rcc->cards_busy);
 					NULLFREE(cardarray);
 				}
 			}
@@ -5890,6 +5974,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		if(cs_strlen(cptr) > 1)
 			{ sscanf(cptr, "%p", (void **)(void *)&cl); }
 
+		cs_readlock(__func__, &clientlist_lock);
 		if(cl && is_valid_client(cl) && (cl->typ == 'c' || cl->typ == 'm'))
 		{
 			const char *cl_usr = username(cl);
@@ -5903,6 +5988,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 				cs_log("Client %s killed by WebIF from %s", cl_usr, cs_inet_ntoa(GET_IP()));
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 
 	if(strcmp(getParam(params, "action"), "resetuserstats") == 0 && !webif_deny_readonly(vars))
@@ -5950,8 +6036,10 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		struct s_client *hideidx = NULL;
 		sscanf(hide, "%p", (void **)(void *)&hideidx);
 
+		cs_readlock(__func__, &clientlist_lock);
 		if(hideidx && is_valid_client(hideidx))
 			{ hideidx->wihidden = 1; }
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 
 	char *hideidle = getParam(params, "hideidle");
@@ -5960,42 +6048,50 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		if(atoi(hideidle) == 2)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 's' || cl->typ == 'h' || cl->typ == 'm'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 3)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'r'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 4)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'p'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 5)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'c'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else
 		{
@@ -6519,7 +6615,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 							{
 								tpl_addVar(vars, TPLADD, "LBLRPSTRVALUE", "no data");
 							}
-							tpl_addVar(vars, TPLADD, "LBLRPVALUE", rdr->label);
+							tpl_addVar(vars, TPLADD, "LBLRPVALUE", xml_encode(vars, rdr->label));
 							tpl_addVar(vars, TPLADD, "LBLRPVALUEENC", urlencode(vars, rdr->label));
 							tpl_addVar(vars, TPLADD, "CLIENTLBVALUE", tpl_getTpl(vars, "CLIENTLBLVALUERP"));
 #else
@@ -6908,6 +7004,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		}
 		int32_t latestactivity = 0;
 		struct s_client *latestclient = NULL;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->account && !strcmp(cl->account->usr, account->usr))
@@ -6936,6 +7033,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 				}
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 	tpl_printf(vars, TPLADD, "TOTAL_USERS", "%d", total_users);
 	tpl_printf(vars, TPLADD, "TOTAL_ACTIVE", "%d", total_users - expired_or_disabled_users);
@@ -7254,6 +7352,7 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 						delete_from_SIDTABBITS(&account->sidtabs.ok, position, sidtablength);
 						delete_from_SIDTABBITS(&account->sidtabs.no, position, sidtablength);
 
+						cs_readlock(__func__, &clientlist_lock);
 						for(cl = first_client->next; cl ; cl = cl->next)
 						{
 							if(account == cl->account)
@@ -7262,8 +7361,10 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 								cl->sidtabs.no = account->sidtabs.no;
 							}
 						}
+						cs_readunlock(__func__, &clientlist_lock);
 					}
 
+					cs_readlock(__func__, &readerlist_lock);
 					LL_ITER itr = ll_iter_create(configured_readers);
 					while((rdr = ll_iter_next(&itr)))
 					{
@@ -7271,6 +7372,7 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 						delete_from_SIDTABBITS(&rdr->sidtabs.no, position, sidtablength);
 						delete_from_SIDTABBITS(&rdr->lb_sidtabs.ok, position, sidtablength);
 					}
+					cs_readunlock(__func__, &readerlist_lock);
 					free_sidtab(sidtab);
 					++counter;
 					break;
@@ -7432,6 +7534,24 @@ static char *send_oscam_shutdown(struct templatevars * vars, FILE * f, struct ur
 #if !defined(__uClinux__)
 #define WEBIF_SCRIPT_MAX_ARGS 32
 #define WEBIF_SCRIPT_MAX_OUTPUT (64 * 1024)
+#define WEBIF_SCRIPT_TIMEOUT_MS 30000
+#define WEBIF_SCRIPT_KILL_GRACE_MS 2000
+
+static int64_t webif_script_now_ms(void)
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec ts;
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		{ return ((int64_t)ts.tv_sec * 1000) + (ts.tv_nsec / 1000000); }
+#endif
+	return (int64_t)time((time_t *)0) * 1000;
+}
+
+static void webif_script_kill(pid_t pid, int sig)
+{
+	if(kill(-pid, sig) != 0)
+		{ kill(pid, sig); }
+}
 
 static int32_t webif_split_script_args(char *buf, char **argv, int32_t max_args)
 {
@@ -7479,8 +7599,16 @@ static int32_t webif_split_script_args(char *buf, char **argv, int32_t max_args)
 static int32_t webif_run_script(struct templatevars *vars, const char *script_path, char *const argv[])
 {
 	int pipefd[2];
+	long max_fd_long;
+	int max_fd;
 	if(pipe(pipefd) != 0)
 		{ return -1; }
+
+	max_fd_long = sysconf(_SC_OPEN_MAX);
+	if(max_fd_long < 3 || max_fd_long > 65536)
+		{ max_fd = 4096; }
+	else
+		{ max_fd = (int)max_fd_long; }
 
 	pid_t pid = fork();
 	if(pid < 0)
@@ -7492,27 +7620,68 @@ static int32_t webif_run_script(struct templatevars *vars, const char *script_pa
 
 	if(pid == 0)
 	{
+		int fd, devnull;
+		setpgid(0, 0);
 		close(pipefd[0]);
 		signal(SIGPIPE, SIG_DFL);
+		devnull = open("/dev/null", O_RDONLY);
+		if(devnull >= 0)
+		{
+			if(devnull != STDIN_FILENO)
+			{
+				dup2(devnull, STDIN_FILENO);
+				close(devnull);
+			}
+		}
 		if(dup2(pipefd[1], STDOUT_FILENO) < 0)
 			{ _exit(127); }
 		if(pipefd[1] != STDOUT_FILENO)
 			{ close(pipefd[1]); }
+		for(fd = 3; fd < max_fd; fd++)
+			{ close(fd); }
 		execv(script_path, argv);
 		_exit(127);
 	}
 
 	close(pipefd[1]);
+	{
+		int flags = fcntl(pipefd[0], F_GETFL, 0);
+		if(flags >= 0)
+			{ fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK); }
+	}
 
 	char buf[1024];
 	size_t total = 0;
 	bool truncated = false;
+	bool timed_out = false;
+	int64_t deadline = webif_script_now_ms() + WEBIF_SCRIPT_TIMEOUT_MS;
 	for(;;)
 	{
+		int64_t remaining = deadline - webif_script_now_ms();
+		if(remaining <= 0 || exit_oscam)
+		{
+			timed_out = true;
+			break;
+		}
+		struct pollfd pfd;
+		pfd.fd = pipefd[0];
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int poll_ms = (remaining > 500) ? 500 : (int)remaining;
+		int prc = poll(&pfd, 1, poll_ms);
+		if(prc < 0)
+		{
+			if(errno == EINTR)
+				{ continue; }
+			break;
+		}
+		if(prc == 0)
+			{ continue; }
+
 		ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
 		if(n < 0)
 		{
-			if(errno == EINTR)
+			if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
 				{ continue; }
 			break;
 		}
@@ -7540,13 +7709,48 @@ static int32_t webif_run_script(struct templatevars *vars, const char *script_pa
 	close(pipefd[0]);
 
 	int status = 0;
-	pid_t wpid;
-	do
-	{
-		wpid = waitpid(pid, &status, 0);
-	}
-	while(wpid < 0 && errno == EINTR);
+	pid_t wpid = 0;
+	bool sent_term = false;
+	int64_t wait_deadline = deadline;
 
+	if(timed_out || truncated)
+	{
+		webif_script_kill(pid, SIGTERM);
+		sent_term = true;
+		wait_deadline = webif_script_now_ms() + WEBIF_SCRIPT_KILL_GRACE_MS;
+	}
+
+	for(;;)
+	{
+		wpid = waitpid(pid, &status, WNOHANG);
+		if(wpid == pid || (wpid < 0 && errno != EINTR))
+			{ break; }
+		if(webif_script_now_ms() >= wait_deadline || exit_oscam)
+		{
+			if(!sent_term)
+			{
+				timed_out = true;
+				webif_script_kill(pid, SIGTERM);
+				sent_term = true;
+				wait_deadline = webif_script_now_ms() + WEBIF_SCRIPT_KILL_GRACE_MS;
+				continue;
+			}
+			webif_script_kill(pid, SIGKILL);
+			do
+			{
+				wpid = waitpid(pid, &status, 0);
+			}
+			while(wpid < 0 && errno == EINTR);
+			break;
+		}
+		cs_sleepms(20);
+	}
+
+	if(timed_out)
+	{
+		tpl_addVar(vars, TPLAPPEND, "SCRIPTRESULTOUT", "\n[Script timed out]\n");
+		return -1;
+	}
 	if(wpid == pid && WIFEXITED(status))
 		{ return WEXITSTATUS(status); }
 	return -1;
@@ -7627,7 +7831,9 @@ static char *send_oscam_script(struct templatevars * vars, struct uriparams * pa
 					}
 				}
 
+				cs_writeunlock(__func__, &http_lock);
 				int32_t rc = webif_run_script(vars, script_path, argv);
+				cs_writelock(__func__, &http_lock);
 				tpl_printf(vars, TPLAPPEND, "CODE", "returncode: %d", rc);
 				tpl_printf(vars, TPLADD, "SCRIPTNAME", "scriptname: %s", xml_encode(vars, scriptname));
 #else
@@ -7677,14 +7883,15 @@ static char *send_oscam_scanusb(struct templatevars * vars)
 		{
 			do{
 				tpl_addVar(vars, TPLADD, "USBENTRYCLASS", "");
+				const char *enc_line = xml_encode(vars, line);
 				if(strstr(line, elems[i + 3])) //match
 				{
-					tpl_addVar(vars, TPLADD, entry, line);
+					tpl_addVar(vars, TPLADD, entry, enc_line);
 					tpl_addVar(vars, TPLADD, "USBENTRYCLASS", "CLASS=\"scanusbsubhead\"");
 				}
 				else
 				{
-					tpl_printf(vars, TPLADD, entry, "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;%s", line);
+					tpl_printf(vars, TPLADD, entry, "&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;%s", enc_line);
 				}
 				tpl_addVar(vars, TPLAPPEND, bit, tpl_getTpl(vars, scan));
 			}
@@ -8342,7 +8549,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 						truncated = true;
 						break;
 					}
-					tpl_addVar(vars, TPLAPPEND, "FILECONTENT", buffer);
+					tpl_addVar(vars, TPLAPPEND, "FILECONTENT", !apicall ? xml_encode(vars, buffer) : buffer);
 					total_read += strlen(buffer);
 				}
 			}
@@ -8350,7 +8557,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 
 			if(content)
 			{
-				tpl_addVar(vars, TPLADD, "FILECONTENT", content);
+				tpl_addVar(vars, TPLADD, "FILECONTENT", !apicall ? xml_encode(vars, content) : content);
 				NULLFREE(content);
 			}
 			else if(view_limit > 0 && (has_filter || (is_reg && total_size > view_limit)))
@@ -8387,7 +8594,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 		tpl_addVar(vars, TPLAPPEND, "FILECONTENT", "File not valid!");
 	}
 
-	tpl_addVar(vars, TPLADD, "PART", file);
+	tpl_addVar(vars, TPLADD, "PART", xml_encode(vars, file));
 	if(is_log_file && !apicall)
 		{ tpl_addVar(vars, TPLADD, "ISLOGFILE", "1"); }
 
@@ -8447,7 +8654,7 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 	while((v_ban_entry = ll_iter_next(&itr)))
 	{
 		tpl_printf(vars, TPLADD, "IPADDRESS", "%s@%d", cs_inet_ntoa(v_ban_entry->v_ip), v_ban_entry->v_port);
-		tpl_addVar(vars, TPLADD, "VIOLATIONUSER", v_ban_entry->info ? v_ban_entry->info : "unknown");
+		tpl_addVar(vars, TPLADD, "VIOLATIONUSER", xml_encode(vars, v_ban_entry->info ? v_ban_entry->info : "unknown"));
 		struct tm st ;
 		localtime_r(&v_ban_entry->v_time.time, &st); // fix me, we need walltime!
 		if(!apicall)
@@ -8545,7 +8752,7 @@ static bool process_single_emm(struct templatevars * vars, struct s_reader * rdr
 		if('\0' != emmdata[0])
 		{
 			len = cs_strlen(emmdata);
-			tpl_addVar(vars, TPLADD, "EP", strtoupper(emmdata));
+			tpl_addVar(vars, TPLADD, "EP", xml_encode(vars, strtoupper(emmdata)));
 			if(key_atob_l(emmdata, emmhex, len))
 			{
 				tpl_addMsg(vars, "Single EMM has not been sent due to wrong value!");
@@ -8554,7 +8761,7 @@ static bool process_single_emm(struct templatevars * vars, struct s_reader * rdr
 			{
 				len /= 2;
 				snprintf(buff, sizeof(buff), "0x%02X", len);
-				tpl_addVar(vars, TPLADD, "EP", strtoupper(emmdata));
+				tpl_addVar(vars, TPLADD, "EP", xml_encode(vars, strtoupper(emmdata)));
 				tpl_addVar(vars, TPLADD, "SIZE", buff);
 
 				if(send_EMM(rdr, caid, csystem, emmhex, len))
@@ -8567,6 +8774,50 @@ static bool process_single_emm(struct templatevars * vars, struct s_reader * rdr
 	}
 	tpl_addVar(vars, TPLADD, "SIZE", "0x00");
 	return false;
+}
+
+#define WEBIF_EMM_FILE_MAX_BYTES (1024 * 1024)
+
+static bool webif_path_in_dir(const char *real_path, const char *dir)
+{
+	if(!real_path || !dir || !dir[0]) { return false; }
+	char real_dir[PATH_MAX];
+	if(!realpath(dir, real_dir)) { return false; }
+	size_t dir_len = cs_strlen(real_dir);
+	if(dir_len == 0) { return false; }
+	if(dir_len == 1 && real_dir[0] == '/')
+		{ return real_path[0] == '/'; }
+	return strncmp(real_path, real_dir, dir_len) == 0 && real_path[dir_len] == '/';
+}
+
+static bool webif_resolve_emm_file(const char *input, char *out, size_t out_size)
+{
+	if(!input || !input[0] || !out || out_size == 0) { return false; }
+	char candidate[PATH_MAX];
+	const char *base = (cfg.emmlogdir && cfg.emmlogdir[0]) ? cfg.emmlogdir : cs_confdir;
+	if(input[0] != '/' && base && base[0])
+	{
+		size_t blen = cs_strlen(base);
+		int n = snprintf(candidate, sizeof(candidate), "%s%s%s", base, (blen > 0 && base[blen - 1] == '/') ? "" : "/", input);
+		if(n < 0 || (size_t)n >= sizeof(candidate)) { return false; }
+	}
+	else
+	{
+		cs_strncpy(candidate, input, sizeof(candidate));
+	}
+
+	char resolved[PATH_MAX];
+	if(!realpath(candidate, resolved)) { return false; }
+	if(!webif_path_in_dir(resolved, cfg.emmlogdir) && !webif_path_in_dir(resolved, cs_confdir))
+		{ return false; }
+
+	struct stat st;
+	if(stat(resolved, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > WEBIF_EMM_FILE_MAX_BYTES)
+		{ return false; }
+
+	if(cs_strlen(resolved) >= out_size) { return false; }
+	cs_strncpy(out, resolved, out_size);
+	return true;
 }
 
 static bool process_emm_file(struct templatevars * vars, struct s_reader * rdr, uint16_t caid, const struct s_cardsystem *csystem, const char *sFilePath)
@@ -8583,10 +8834,11 @@ static bool process_emm_file(struct templatevars * vars, struct s_reader * rdr, 
 	if(NULL != rdr && NULL != sFilePath && '\0' != sFilePath[0])
 	{
 		char sMessage[128] = {0};
-		if(true == file_exists(sFilePath))
+		char resolved_path[PATH_MAX];
+		if(webif_resolve_emm_file(sFilePath, resolved_path, sizeof(resolved_path)))
 		{
 			FILE *fp;
-			if((fp = fopen(sFilePath, "r")))
+			if((fp = fopen(resolved_path, "r")))
 			{
 				char line[2048] = {'\0'};
 				uint8_t emmhex[513] = {'\0'};
@@ -8634,14 +8886,13 @@ static bool process_emm_file(struct templatevars * vars, struct s_reader * rdr, 
 			}
 			else
 			{
-				snprintf(sMessage, sizeof(sMessage), "Cannot open file '%s' (errno=%d: %s)\n", sFilePath, errno, strerror(errno));
+				snprintf(sMessage, sizeof(sMessage), "Cannot open file '%s' (errno=%d: %s)\n", xml_encode(vars, sFilePath), errno, strerror(errno));
 				tpl_addMsg(vars, sMessage);
 			}
 		}
 		else
 		{
-			snprintf(sMessage, sizeof(sMessage), "FILE \"%s\" not found!", sFilePath);
-			tpl_addMsg(vars, sMessage);
+			tpl_addMsg(vars, "EMM file not found or not allowed (must be a regular file inside emmlogdir or config dir).");
 		}
 		bret = true;
 	}
@@ -8663,8 +8914,8 @@ static char *send_oscam_EMM_running(struct templatevars * vars, struct uriparams
 	struct s_reader *rdr = NULL;
 
 	setActiveMenu(vars, MNU_READERS);
-	tpl_addVar(vars, TPLADD, "READER", getParam(params, "label"));
-	tpl_addVar(vars, TPLADD, "FNAME", getParam(params, "emmfile"));
+	tpl_addVar(vars, TPLADD, "READER", xml_encode(vars, getParam(params, "label")));
+	tpl_addVar(vars, TPLADD, "FNAME", xml_encode(vars, getParam(params, "emmfile")));
 
 	if(webif_deny_readonly(vars))
 		{ return tpl_getTpl(vars, "EMM_RUNNING"); }
@@ -8727,7 +8978,7 @@ static char *send_oscam_EMM_running(struct templatevars * vars, struct uriparams
 	else
 	{
 		char sMessage[128] = {0};
-		snprintf(sMessage, sizeof(sMessage), "READER \"%s\" not found!", getParam(params, "label"));
+		snprintf(sMessage, sizeof(sMessage), "READER \"%s\" not found!", xml_encode(vars, getParam(params, "label")));
 		tpl_addMsg(vars, sMessage);
 		tpl_addVar(vars, TPLADD, "READER", "reader not found");
 	}
@@ -8739,7 +8990,7 @@ static char *send_oscam_EMM(struct templatevars * vars, struct uriparams * param
 {
 
 	setActiveMenu(vars, MNU_READERS);
-	tpl_addVar(vars, TPLADD, "READER", getParam(params, "label"));
+	tpl_addVar(vars, TPLADD, "READER", xml_encode(vars, getParam(params, "label")));
 
 	struct s_reader *rdr = NULL;
 	rdr = get_reader_by_label(getParam(params, "label"));
@@ -8771,18 +9022,19 @@ static char *send_oscam_EMM(struct templatevars * vars, struct uriparams * param
 	int num_emm_types = 3;
 	int i;
 
-	emm_path = cfg.emmlogdir ? cfg.emmlogdir : cs_confdir;
+	emm_path = (cfg.emmlogdir && cfg.emmlogdir[0]) ? cfg.emmlogdir : cs_confdir;
+	size_t emm_path_len = cs_strlen(emm_path);
+	bool safe_rdr_label = (rdr && rdr->label[0] && !strchr(rdr->label, '/') && !strchr(rdr->label, '\\') && !strstr(rdr->label, ".."));
 
-	for( i = 0 ; i < num_emm_types; i++ )
+	for( i = 0 ; safe_rdr_label && i < num_emm_types; i++ )
 	{
-		snprintf(filename, sizeof(filename), "%s%s%s%s", getParam(params, "label"), "_", emm_types[i], ".log");
-		snprintf(targetfile, sizeof(targetfile), "%s%s%s", emm_path, emm_path[cs_strlen(emm_path) - 1] == '/' ? "" : "/", filename);
+		snprintf(filename, sizeof(filename), "%s_%s.log", rdr->label, emm_types[i]);
+		snprintf(targetfile, sizeof(targetfile), "%s%s%s", emm_path, (emm_path_len > 0 && emm_path[emm_path_len - 1] == '/') ? "" : "/", filename);
 		snprintf(emm_txt, sizeof(emm_txt), "%s_TXT", emm_names[i]);
-		tpl_addVar(vars, TPLADD, emm_txt, filename);
+		tpl_addVar(vars, TPLADD, emm_txt, xml_encode(vars, filename));
 
-		if((fp = fopen(targetfile, "r")) != NULL)
+		if(stat(targetfile, &sb) == 0 && S_ISREG(sb.st_mode) && (fp = fopen(targetfile, "r")) != NULL)
 		{
-			stat(targetfile, &sb);
 			tpl_printf(vars, TPLAPPEND, emm_txt, " (Size: %'.2f kB)", (double)sb.st_size/1024);
 
 			if(emm_max_size[i]>=0)
@@ -8826,7 +9078,7 @@ static char *send_oscam_EMM(struct templatevars * vars, struct uriparams * param
 				for(emm_d=emmrs;emm_d>0;--emm_d)
 				{
 					snprintf(tmpstr, sizeof(tmpstr), "LINE_%d", emm_d);
-					tpl_printf(vars, TPLAPPEND, emm_names[i], "<a class=\"tosingleemm\" href=\"#\">%s</a>\n", tpl_getVar(vars, tmpstr));
+					tpl_printf(vars, TPLAPPEND, emm_names[i], "<a class=\"tosingleemm\" href=\"#\">%s</a>\n", xml_encode(vars, tpl_getVar(vars, tmpstr)));
 					if(sb.st_size > emm_max_size[i]*1024 && !cfg.http_readonly) { tpl_printf(vars, TPLAPPEND, "EMM_TMP", "%s\n", tpl_getVar(vars, tmpstr)); }
 					tpl_addVar(vars, TPLADD, tmpstr, "");
 				}
@@ -8848,7 +9100,7 @@ static char *send_oscam_EMM(struct templatevars * vars, struct uriparams * param
 							fprintf(fs, "%s", tpl_getVar(vars, "EMM_TMP"));
 							fclose(fs);
 						}
-						tpl_printf(vars, TPLAPPEND, emm_txt, "<br><b>New reduced File created!</b> Size of Original File is higher as %d kB, saved to %s", emm_max_size[i], orgfile);
+						tpl_printf(vars, TPLAPPEND, emm_txt, "<br><b>New reduced File created!</b> Size of Original File is higher as %d kB, saved to %s", emm_max_size[i], xml_encode(vars, orgfile));
 					}
 				}
 				tpl_addVar(vars, TPLADD, "EMM_TMP", "");
@@ -8941,6 +9193,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 	const char *cacheex_name_link_tpl = NULL;
 	tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", "");
 
+	cs_readlock(__func__, &clientlist_lock);
 	for(cl = first_client; cl ; cl = cl->next)
 	{
 #ifdef CS_CACHEEX_AIO
@@ -9185,6 +9438,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			written = 0;
 		}
 	}
+	cs_readunlock(__func__, &clientlist_lock);
 
 	float cachesum = first_client ? first_client->cwcacheexgot : 1;
 	if(cachesum < 1)
@@ -9234,15 +9488,15 @@ static char *send_oscam_wiki(struct templatevars *vars, struct uriparams *params
 
 	if(text)
 	{
-		tpl_addVar(vars, TPLADD, "WIKIPARAM", param);
-		tpl_addVar(vars, TPLADD, "WIKICONFIG", config);
+		tpl_addVar(vars, TPLADD, "WIKIPARAM", json_encode(vars, param));
+		tpl_addVar(vars, TPLADD, "WIKICONFIG", json_encode(vars, config));
 		tpl_addVar(vars, TPLADD, "WIKITEXT", json_encode(vars, text));
 		return tpl_getTpl(vars, "WIKIJSON");
 	}
 	else
 	{
-		tpl_addVar(vars, TPLADD, "WIKIPARAM", param);
-		tpl_addVar(vars, TPLADD, "WIKICONFIG", config);
+		tpl_addVar(vars, TPLADD, "WIKIPARAM", json_encode(vars, param));
+		tpl_addVar(vars, TPLADD, "WIKICONFIG", json_encode(vars, config));
 		return tpl_getTpl(vars, "WIKINOTFOUND");
 	}
 }
@@ -9418,6 +9672,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 		time_t now = time((time_t *)0);
 		const char *usr;
 		struct s_client *cl;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client; cl ; cl = cl->next)
 		{
 			if(cl->wihidden != 1)
@@ -9474,6 +9729,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				}
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 		return tpl_getTpl(vars, "APISTATUS");
 	}
 	else if(strcmp(getParam(params, "part"), "readerstats") == 0)
@@ -9609,12 +9865,41 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 	}
 }
 
+static bool webif_is_safe_image_name(const char *wanted)
+{
+	size_t len = cs_strlen(wanted);
+	size_t i;
+	if(len <= 3 || wanted[0] != 'I' || wanted[1] != 'C' || strstr(wanted, ".."))
+		{ return false; }
+	for(i = 0; i < len; ++i)
+	{
+		unsigned char c = (unsigned char)wanted[i];
+		if(!(isalnum(c) || c == '_' || c == '-' || c == '.'))
+			{ return false; }
+	}
+	return true;
+}
+
+static bool webif_is_safe_image_mime(const char *mime)
+{
+	const char *p;
+	if(!mime || strncasecmp(mime, "image/", 6) != 0 || mime[6] == '\0')
+		{ return false; }
+	for(p = mime + 6; *p; ++p)
+	{
+		unsigned char c = (unsigned char)*p;
+		if(!(isalnum(c) || c == '-' || c == '+' || c == '.'))
+			{ return false; }
+	}
+	return true;
+}
+
 static char *send_oscam_image(struct templatevars * vars, FILE * f, struct uriparams * params, char *image, time_t modifiedheader, uint32_t etagheader, char *extraheader)
 {
 	char *wanted;
 	if(image == NULL) { wanted = getParam(params, "i"); }
 	else { wanted = image; }
-	if(cs_strlen(wanted) > 3 && wanted[0] == 'I' && wanted[1] == 'C')
+	if(webif_is_safe_image_name(wanted))
 	{
 		if(etagheader == 0)
 		{
@@ -9625,11 +9910,10 @@ static char *send_oscam_image(struct templatevars * vars, FILE * f, struct uripa
 			if(tpl_path)
 			{
 				char path[255];
-				if(cs_strlen(tpl_getTplPath(wanted, tpl_path, path, 255)) > 0 && file_exists(path))
+				struct stat st;
+				if(cs_strlen(tpl_getTplPath(wanted, tpl_path, path, 255)) > 0 && stat(path, &st) == 0 && S_ISREG(st.st_mode))
 				{
-					struct stat st;
 					disktpl = 1;
-					stat(path, &st);
 					if((time_t)st.st_mtime < modifiedheader)
 					{
 						send_header304(f, extraheader);
@@ -9650,6 +9934,7 @@ static char *send_oscam_image(struct templatevars * vars, FILE * f, struct uripa
 			while(ptr[0] != ';' && ptr[0] != '\0') { ++ptr; }
 			if(ptr[0] != '\0' && ptr[1] != '\0') { ptr[0] = '\0'; }
 			else { return "0"; }
+			if(!webif_is_safe_image_mime(header + 5)) { return "0"; }
 			ptr = strstr(ptr + 1, "base64,");
 			if(ptr != NULL)
 			{
@@ -9702,6 +9987,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		return false;
 	}
 
+	cs_writelock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 		if(rdr->ph.num == R_GHTTP) { i++; } // count existing ghttp readers
@@ -9714,6 +10000,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		struct s_reader *newrdr;
 		if(!cs_malloc(&newrdr, sizeof(struct s_reader)))
 		{
+			cs_writeunlock(__func__, &readerlist_lock);
 			tpl_addMsg(vars, "Create reader failed!");
 			return false;
 		};
@@ -9726,6 +10013,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		ll_append(configured_readers, newrdr);
 		i++;
 	}
+	cs_writeunlock(__func__, &readerlist_lock);
 
 	uint16_t port = 0;
 	char *str = strstr(name, ":");
@@ -9735,7 +10023,12 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		str[0] = '\0';
 	}
 
+	LLIST *to_remove = ll_create("ghttp-remove");
+	struct s_reader *to_restart[3] = { NULL, NULL, NULL };
+	int8_t restart_cnt = 0;
+
 	i = 0;
+	cs_readlock(__func__, &readerlist_lock);
 	itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 	{
@@ -9743,10 +10036,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		{
 			if(i > 2)   // remove superflous
 			{
-				cs_log("GHttp autoconf: removing reader %s", rdr->label);
-				inactivate_reader(rdr);
-				ll_iter_remove(&itr);
-				free_reader(rdr);
+				if(to_remove) { ll_append(to_remove, rdr); }
 			}
 			else     // reconfigure the 3 first ghttp readers
 			{
@@ -9771,17 +10061,33 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 				}
 				if(i == 2) { rdr->fallback = 1; }
 				else { rdr->fallback = 0; }
+				to_restart[restart_cnt++] = rdr;
 				i++;
 			}
 		}
 	}
+	cs_readunlock(__func__, &readerlist_lock);
+
+	if(to_remove)
+	{
+		itr = ll_iter_create(to_remove);
+		while((rdr = ll_iter_next(&itr)))
+		{
+			cs_log("GHttp autoconf: removing reader %s", rdr->label);
+			inactivate_reader(rdr);
+			cs_writelock(__func__, &readerlist_lock);
+			ll_remove(configured_readers, rdr);
+			cs_writeunlock(__func__, &readerlist_lock);
+			free_reader(rdr);
+		}
+		ll_destroy(&to_remove);
+	}
+
 	cs_log("GHttp autoconf: Saving %d readers", i);
 	if(write_server() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
-	itr = ll_iter_create(configured_readers);
-	while((rdr = ll_iter_next(&itr)))
+	for(i = 0; i < restart_cnt; i++)
 	{
-		if(rdr->ph.num == R_GHTTP)
-			{ restart_cardreader(rdr, 1); }
+		restart_cardreader(to_restart[i], 1);
 	}
 	return true;
 }
@@ -9808,19 +10114,19 @@ static char *send_oscam_ghttp(struct templatevars * vars, struct uriparams * par
 				tpl_addVar(vars, TPLADD, "USERREQ", "<FONT COLOR='red'>(Required)</FONT>");
 				missing = true;
 			}
-			else { tpl_addVar(vars, TPLADD, "GACUSER", getParam(params, "gacuser")); }
+			else { tpl_addVar(vars, TPLADD, "GACUSER", xml_encode(vars, getParam(params, "gacuser"))); }
 			if(cs_strlen(getParam(params, "gacpasswd")) == 0)
 			{
 				tpl_addVar(vars, TPLADD, "PWDREQ", "<FONT COLOR='red'>(Required)</FONT>");
 				missing = true;
 			}
-			else { tpl_addVar(vars, TPLADD, "GACPASSWD", getParam(params, "gacpasswd")); }
+			else { tpl_addVar(vars, TPLADD, "GACPASSWD", xml_encode(vars, getParam(params, "gacpasswd"))); }
 			if(cs_strlen(getParam(params, "gacname")) == 0)
 			{
 				tpl_addVar(vars, TPLADD, "NAMEREQ", "<FONT COLOR='red'>(Required)</FONT>");
 				missing = true;
 			}
-			else { tpl_addVar(vars, TPLADD, "GACNAME", getParam(params, "gacname")); }
+			else { tpl_addVar(vars, TPLADD, "GACNAME", xml_encode(vars, getParam(params, "gacname"))); }
 			if(missing) { return tpl_getTpl(vars, "PREAUTOCONF"); }
 			cs_log("GHttp autoconf requested by WebIF from %s", cs_inet_ntoa(GET_IP()));
 		}
@@ -9855,17 +10161,17 @@ static char *send_oscam_ghttp(struct templatevars * vars, struct uriparams * par
 				parseParams(&tokenprms, token);
 				if(cs_strlen(getParam(&tokenprms, "u")) > 0)
 				{
-					tpl_addVar(vars, TPLADD, "GACUSER", getParam(&tokenprms, "u"));
+					tpl_addVar(vars, TPLADD, "GACUSER", xml_encode(vars, getParam(&tokenprms, "u")));
 					tpl_addVar(vars, TPLADD, "USERRDONLY", "readonly");
 				}
 				if(cs_strlen(getParam(&tokenprms, "p")) > 0)
 				{
-					tpl_addVar(vars, TPLADD, "GACPASSWD", getParam(&tokenprms, "p"));
+					tpl_addVar(vars, TPLADD, "GACPASSWD", xml_encode(vars, getParam(&tokenprms, "p")));
 					tpl_addVar(vars, TPLADD, "PWDRDONLY", "readonly");
 				}
 				if(cs_strlen(getParam(&tokenprms, "n")) > 0)
 				{
-					tpl_addVar(vars, TPLADD, "GACNAME", getParam(&tokenprms, "n"));
+					tpl_addVar(vars, TPLADD, "GACNAME", xml_encode(vars, getParam(&tokenprms, "n")));
 					tpl_addVar(vars, TPLADD, "NAMERDONLY", "readonly");
 				}
 			}
@@ -9875,7 +10181,7 @@ static char *send_oscam_ghttp(struct templatevars * vars, struct uriparams * par
 }
 #endif
 
-static int8_t check_httpip(IN_ADDR_T addr)
+static int8_t check_httpip_locked(IN_ADDR_T addr)
 {
 	int8_t i = 0;
 	// check all previously dyndns resolved addresses
@@ -9889,52 +10195,82 @@ static int8_t check_httpip(IN_ADDR_T addr)
 
 static int8_t check_httpdyndns(IN_ADDR_T addr)
 {
+	time_t now;
+	int8_t i;
+	bool need_resolve = false;
+	char hosts[MAX_HTTP_DYNDNS][64];
+	IN_ADDR_T resolved[MAX_HTTP_DYNDNS];
 
-	// check all previously dyndns resolved addresses
-	if(check_httpip(addr))
-		{ return 1; }
-
-	// we are not ok, so resolve all dyndns entries into IP's - maybe outdated IP's
-
-	if(cfg.http_dyndns[0][0])
+	SAFE_MUTEX_LOCK(&webif_dyndns_lock);
+	if(check_httpip_locked(addr))
 	{
-		int8_t i = 0;
-		for(i = 0; i < MAX_HTTP_DYNDNS; i++)
-		{
-			if(cfg.http_dyndns[i][0])
-			{
-				cs_resolve((const char *)cfg.http_dyndns[i], &cfg.http_dynip[i], NULL, NULL);
-				cs_log_dbg(D_TRACE, "WebIf: httpdyndns [%d] resolved %s to %s ", i, (char *)cfg.http_dyndns[i], cs_inet_ntoa(cfg.http_dynip[i]));
-			}
-		}
+		SAFE_MUTEX_UNLOCK(&webif_dyndns_lock);
+		return 1;
 	}
-	else
+	now = webif_dyndns_now();
+	if(webif_dyndns_last_resolve == 0 || (now - webif_dyndns_last_resolve) >= WEBIF_DYNDNS_CACHE_SECS)
+	{
+		webif_dyndns_last_resolve = now;
+		need_resolve = true;
+	}
+	SAFE_MUTEX_UNLOCK(&webif_dyndns_lock);
+
+	if(!need_resolve)
+		{ return 0; }
+
+	memset(hosts, 0, sizeof(hosts));
+	memset(resolved, 0, sizeof(resolved));
+
+	cs_readlock(__func__, &http_lock);
+	for(i = 0; i < MAX_HTTP_DYNDNS; i++)
+	{
+		if(cfg.http_dyndns[i][0])
+			{ cs_strncpy(hosts[i], (const char *)cfg.http_dyndns[i], sizeof(hosts[i])); }
+	}
+	cs_readunlock(__func__, &http_lock);
+
+	if(!hosts[0][0])
 	{
 		cs_log_dbg(D_TRACE, "WebIf: No dyndns addresses found");
 		return 0;
 	}
 
-	// again check all dyndns resolved addresses
-	if(check_httpip(addr))
-		{ return 1; }
+	for(i = 0; i < MAX_HTTP_DYNDNS; i++)
+	{
+		if(hosts[i][0])
+		{
+			cs_resolve(hosts[i], &resolved[i], NULL, NULL);
+			cs_log_dbg(D_TRACE, "WebIf: httpdyndns [%d] resolved %s to %s ", i, hosts[i], cs_inet_ntoa(resolved[i]));
+		}
+	}
 
-	return 0;
+	SAFE_MUTEX_LOCK(&webif_dyndns_lock);
+	for(i = 0; i < MAX_HTTP_DYNDNS; i++)
+		{ IP_ASSIGN(cfg.http_dynip[i], resolved[i]); }
+	i = check_httpip_locked(addr);
+	SAFE_MUTEX_UNLOCK(&webif_dyndns_lock);
+
+	return i;
 }
 
 static int8_t check_valid_origin(IN_ADDR_T addr)
 {
+	int8_t allowed = 0;
+	bool has_dyndns = false;
 
 	// check whether requesting IP is in allowed IP ranges
-	if(check_ip(cfg.http_allowed, addr))
+	cs_readlock(__func__, &http_lock);
+	allowed = check_ip(cfg.http_allowed, addr);
+	has_dyndns = (cfg.http_dyndns[0][0] != '\0');
+	cs_readunlock(__func__, &http_lock);
+
+	if(allowed)
 		{ return 1; }
 
-	// we havn't found the requesting IP in allowed range. So we check for allowed httpdyndns as last chance
-	if(cfg.http_dyndns[0][0])
-	{
-		int8_t ok;
-		ok = check_httpdyndns(addr);
-		return ok;
-	}
+	// we haven't found the requesting IP in allowed range. So we check for allowed httpdyndns as last chance
+	if(has_dyndns)
+		{ return check_httpdyndns(addr); }
+
 	return 0;
 }
 
@@ -10245,19 +10581,47 @@ static bool is_api_page(enum webif_page page)
 	return page == WEBIF_PAGE_API_HTML || page == WEBIF_PAGE_API_XML || page == WEBIF_PAGE_API_JSON;
 }
 
+static bool webif_is_valid_jsonp_callback(const char *cb)
+{
+	size_t len = cs_strlen(cb);
+	size_t i;
+	if(len == 0 || len > 64) { return false; }
+	for(i = 0; i < len; ++i)
+	{
+		unsigned char c = (unsigned char)cb[i];
+		if(i == 0 || cb[i - 1] == '.')
+		{
+			if(!(isalpha(c) || c == '_' || c == '$')) { return false; }
+		}
+		else if(c == '.')
+		{
+			if(i + 1 >= len) { return false; }
+		}
+		else if(!(isalnum(c) || c == '_' || c == '$'))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 static int32_t process_request(FILE * f, IN_ADDR_T in)
 {
 	int32_t ok = 0;
+	int32_t ka_requests = 0;
+	int32_t auth_failures = 0;
 	int8_t *keepalive = (int8_t *)pthread_getspecific(getkeepalive);
 	IN_ADDR_T addr = GET_IP();
 
 	do
 	{
+		int8_t was_keepalive = *keepalive;
 #ifdef WITH_SSL
-		if(!ssl_active && *keepalive) { fflush(f); }
+		if(!ssl_active && was_keepalive) { fflush(f); }
 #else
-		if(*keepalive) { fflush(f); }
+		if(was_keepalive) { fflush(f); }
 #endif
+		*keepalive = 0;
 
 		// at this point we do all checks related origin IP, ranges and dyndns stuff
 		ok = check_valid_origin(addr);
@@ -10327,9 +10691,10 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 
 		if(!filebuf || bufsize < 1)
 		{
-			if(!*keepalive) { cs_log_dbg(D_CLIENT, "WebIf: No data received from client %s. Closing connection.", cs_inet_ntoa(addr)); }
+			if(!was_keepalive) { cs_log_dbg(D_CLIENT, "WebIf: No data received from client %s. Closing connection.", cs_inet_ntoa(addr)); }
 			return -1;
 		}
+		ka_requests++;
 
 		buf = filebuf;
 
@@ -10372,7 +10737,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 		/* allow only alphanumeric sub-folders */
 		int32_t subdirLen = nameInUrl - path;
 		subdir[0] = '\0';
-		if(subdirLen > 0 && subdirLen < 32)
+		if(subdirLen > 1 && subdirLen < 32)
 		{
 			cs_strncpy(subdir, path + 1, subdirLen);
 
@@ -10409,10 +10774,12 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 
 		parseParams(&params, pch);
 
+		cs_readlock(__func__, &http_lock);
 		bool has_user = (cfg.http_user != NULL);
 		bool has_pwd = (cfg.http_pwd != NULL);
 		if(has_user != has_pwd)
 		{
+			cs_readunlock(__func__, &http_lock);
 			cs_log("WebIf: access denied for %s - incomplete HTTP credentials (both httpuser and httppwd must be set)", cs_inet_ntoa(addr));
 			send_error(f, 403, "Forbidden", NULL, "Access denied.", 0);
 			NULLFREE(req_uri);
@@ -10456,11 +10823,12 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				for(pch = str1 + 14; pch[0] != '"' && pch[0] != '\0'; ++pch) { ; }
 				if(cs_strlen(pch) > 5) { etagheader = (uint32_t)strtoul(++pch, NULL, 10); }
 			}
-			else if(len > 12 && strncasecmp(str1, "Connection: Keep-Alive", 22) == 0 && strcmp(method, "POST"))
+			else if(len > 12 && strncasecmp(str1, "Connection: Keep-Alive", 22) == 0 && strcmp(method, "POST") && !exit_oscam && ka_requests < WEBIF_MAX_KEEPALIVE_REQS)
 			{
 				*keepalive = 1;
 			}
 		}
+		cs_readunlock(__func__, &http_lock);
 		NULLFREE(req_uri);
 
 		if(has_user && has_pwd)
@@ -10505,16 +10873,20 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 			if (authok != 1)
 			{
 				char *msg = "Access denied.\n";
+				auth_failures++;
+				if(auth_failures >= WEBIF_MAX_AUTH_FAILS_PER_CONN)
+					{ *keepalive = 0; }
 				send_headers(f, 401, "Unauthorized", extraheader, "text/html", 0, cs_strlen(msg), msg, 0);
 				webif_write(msg, f);
 				NULLFREE(authheader);
 				NULLFREE(filebuf);
-				if (*keepalive) {
+				if (*keepalive && !exit_oscam) {
 					continue;
 				} else {
 					return 0;
 				}
 			}
+			auth_failures = 0;
 			NULLFREE(authheader);
 		}
 		else
@@ -10525,15 +10897,21 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 		/*build page*/
 		if(pgidx == WEBIF_PAGE_CSS)
 		{
+			cs_readlock(__func__, &http_lock);
 			send_file(f, "CSS", subdir, modifiedheader, etagheader, extraheader);
+			cs_readunlock(__func__, &http_lock);
 		}
 		else if(pgidx == WEBIF_PAGE_JS)
 		{
+			cs_readlock(__func__, &http_lock);
 			send_file(f, "JS", subdir, modifiedheader, etagheader, extraheader);
+			cs_readunlock(__func__, &http_lock);
 		}
 		else if(pgidx == WEBIF_PAGE_JQUERY)
 		{
+			cs_readlock(__func__, &http_lock);
 			send_file(f, "JQ", subdir, modifiedheader, etagheader, extraheader);
+			cs_readunlock(__func__, &http_lock);
 		}
 		else if(pgidx == WEBIF_PAGE_FILES && streq(getParam(&params, "action"), "download"))
 		{
@@ -10542,6 +10920,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 		else
 		{
 			time_t t;
+			bool readonly_page = (pgidx == WEBIF_PAGE_IMAGE || pgidx == WEBIF_PAGE_FAVICON || pgidx == WEBIF_PAGE_GRAPH || pgidx == WEBIF_PAGE_ROBOTS);
 			struct templatevars *vars = tpl_create();
 			if(vars == NULL)
 			{
@@ -10549,6 +10928,10 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				NULLFREE(filebuf);
 				return 0;
 			}
+
+			// WebIf allows modifying many things. Hold readlock for static/image pages and writelock for dynamic pages across cfg.http_* access.
+			if(readonly_page) { cs_readlock(__func__, &http_lock); }
+			else { cs_writelock(__func__, &http_lock); }
 
 			tpl_addVar(vars, TPLADD, "SUBDIR", subdir);
 
@@ -10577,11 +10960,9 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 					tpl_addVar(vars, TPLADD, "DETECTED_BOXTYPE", boxtype_get());
 			}
 
-			if(cfg.http_locale){
-				float decimal_point = 0.0;
-				setlocale(LC_ALL, cfg.http_locale);
-				tpl_printf(vars, TPLADD, "TMP_DECPOINT", "%.1f", decimal_point);
-				tpl_addVar(vars, TPLADD, "LOCALE_DECPOINT", strstr(tpl_getVar(vars, "TMP_DECPOINT"), ",") ? ",": ".");
+			if(cfg.http_locale && cfg.http_locale[0])
+			{
+				tpl_addVar(vars, TPLADD, "LOCALE_DECPOINT", webif_locale_decpoint);
 			}
 
 			tpl_addVar(vars, TPLADD, "HTTP_CHARSET", "UTF-8");
@@ -10605,7 +10986,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 #ifdef WEBIF_JQUERY
 			tpl_printf(vars, TPLADD, "SRCJQUERY", "jquery.js?v=%s", CS_VERSION);
 #else
-			tpl_addVar(vars, TPLADD, "SRCJQUERY", cfg.http_extern_jquery);
+			tpl_addVar(vars, TPLADD, "SRCJQUERY", xml_encode(vars, cfg.http_extern_jquery));
 #endif
 
 			if(picon_exists("LOGO")||cs_strlen(tpl_getTpl(vars, "IC_LOGO"))>3)
@@ -10634,9 +11015,10 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				tpl_addVar(vars, TPLADD, "APISTARTTIME", tbuffer);
 				tpl_printf(vars, TPLADD, "APIRUNTIME", "%" PRId64, (int64_t)now - first_client->login);
 				tpl_printf(vars, TPLADD, "APIREADONLY", "%d", cfg.http_readonly);
-				if(strcmp(getParam(&params, "callback"), ""))
+				const char *cb = getParam(&params, "callback");
+				if(pgidx == WEBIF_PAGE_API_JSON && webif_is_valid_jsonp_callback(cb))
 				{
-					tpl_printf(vars, TPLADD, "CALLBACK", "%s%s", getParam(&params, "callback"), "(");
+					tpl_printf(vars, TPLADD, "CALLBACK", "%s(", cb);
 					tpl_addVar(vars, TPLADD, "ENDBRACKET", ")");
 				}
 
@@ -10663,8 +11045,6 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 
 			char *result = NULL;
 
-			// WebIf allows modifying many things. Thus, all pages except images/css/static are expected to be non-threadsafe!
-			if(pgidx != WEBIF_PAGE_IMAGE && pgidx != WEBIF_PAGE_FAVICON && pgidx != WEBIF_PAGE_GRAPH && pgidx != WEBIF_PAGE_ROBOTS) { cs_writelock(__func__, &http_lock); }
 			switch(pgidx)
 			{
 			case WEBIF_PAGE_CONFIG:
@@ -10770,7 +11150,8 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				result = send_oscam_status(vars, &params, 0);
 				break;
 			}
-			if(pgidx != WEBIF_PAGE_IMAGE && pgidx != WEBIF_PAGE_FAVICON && pgidx != WEBIF_PAGE_GRAPH && pgidx != WEBIF_PAGE_ROBOTS) { cs_writeunlock(__func__, &http_lock); }
+			if(readonly_page) { cs_readunlock(__func__, &http_lock); }
+			else { cs_writeunlock(__func__, &http_lock); }
 
 			if(result == NULL || !strcmp(result, "0") || cs_strlen(result) == 0) { send_error500(f); }
 			else if(strcmp(result, "1"))
@@ -11000,6 +11381,7 @@ static void *http_server(void *UNUSED(d))
 
 	struct SOCKADDR sin;
 	socklen_t len = 0;
+	int32_t listen_sock = -1;
 	memset(&sin, 0, sizeof(sin));
 
 	bool do_ipv6 = config_enabled(IPV6SUPPORT);
@@ -11018,7 +11400,7 @@ static void *http_server(void *UNUSED(d))
 	if(do_ipv6)
 	{
 		len = sizeof(struct sockaddr_in6);
-		if((sock = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)) < 0)
+		if((listen_sock = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)) < 0)
 		{
 			cs_log("HTTP Server: ERROR: Creating IPv6 socket failed! (errno=%d %s)", errno, strerror(errno));
 			cs_log("HTTP Server: Falling back to IPv4.");
@@ -11049,9 +11431,10 @@ static void *http_server(void *UNUSED(d))
 	if(!do_ipv6)
 	{
 		len = sizeof(struct sockaddr_in);
-		if((sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0)
+		if((listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) < 0)
 		{
 			cs_log("HTTP Server: ERROR: Creating socket failed! (errno=%d %s)", errno, strerror(errno));
+			free_client(cl);
 			return NULL;
 		}
 		struct sockaddr_in *ia4 = (struct sockaddr_in *)&sin;
@@ -11071,24 +11454,30 @@ static void *http_server(void *UNUSED(d))
 		ia4->sin_port = htons(cfg.http_port);
 	}
 
-	if(setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
+	if(setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
 	{
 		cs_log("HTTP Server: Setting SO_REUSEADDR via setsockopt failed! (errno=%d %s)", errno, strerror(errno));
 	}
 
-	if(bind(sock, (struct sockaddr *)&sin, len) < 0)
+	if(bind(listen_sock, (struct sockaddr *)&sin, len) < 0)
 	{
 		cs_log("HTTP Server couldn't bind on port %d (errno=%d %s). Not starting HTTP!", cfg.http_port, errno, strerror(errno));
-		close(sock);
+		close(listen_sock);
+		free_client(cl);
 		return NULL;
 	}
 
-	if(listen(sock, SOMAXCONN) < 0)
+	if(listen(listen_sock, SOMAXCONN) < 0)
 	{
 		cs_log("HTTP Server: Call to listen() failed! (errno=%d %s)", errno, strerror(errno));
-		close(sock);
+		close(listen_sock);
+		free_client(cl);
 		return NULL;
 	}
+
+	SAFE_MUTEX_LOCK(&webif_worker_lock);
+	sock = listen_sock;
+	SAFE_MUTEX_UNLOCK(&webif_worker_lock);
 
 	IN_ADDR_T bound_ip;
 	set_null_ip(&bound_ip);
@@ -11126,7 +11515,8 @@ static void *http_server(void *UNUSED(d))
 
 	while(!exit_oscam)
 	{
-		if((s = accept(sock, (struct sockaddr *) &remote, &len)) < 0)
+		socklen_t remote_len = len;
+		if((s = accept(listen_sock, (struct sockaddr *) &remote, &remote_len)) < 0)
 		{
 			if(exit_oscam)
 				{ break; }
@@ -11147,7 +11537,8 @@ static void *http_server(void *UNUSED(d))
 				cs_sleepms(5);
 				continue;
 			}
-			getpeername(s, (struct sockaddr *) &remote, &len);
+			remote_len = len;
+			getpeername(s, (struct sockaddr *) &remote, &remote_len);
 			if(!cs_malloc(&conn, sizeof(struct s_connection)))
 			{
 				close(s);
@@ -11202,21 +11593,45 @@ static void *http_server(void *UNUSED(d))
 			}
 		}
 	}
-	// Wait a bit so that we don't close ressources while http threads are active
-	cs_sleepms(300);
+
+	SAFE_MUTEX_LOCK(&webif_worker_lock);
+	sock = -1;
+	SAFE_MUTEX_UNLOCK(&webif_worker_lock);
+	close(listen_sock);
+
+	// Wait for active HTTP worker threads to finish before freeing shared resources
+	struct timespec wait_until;
+	int32_t remaining = 0;
+	add_ms_to_timespec(&wait_until, WEBIF_SHUTDOWN_WAIT_MS);
+	SAFE_MUTEX_LOCK(&webif_worker_lock);
+	while(webif_active_workers > 0)
+	{
+		int32_t wrc = pthread_cond_timedwait(&webif_worker_cond, &webif_worker_lock, &wait_until);
+		if(wrc != 0 && wrc != EINTR)
+			{ break; }
+	}
+	remaining = webif_active_workers;
+	SAFE_MUTEX_UNLOCK(&webif_worker_lock);
+
+	if(remaining == 0)
+	{
 #ifdef WITH_SSL
-	SSL_CTX_free(ctx);
-	CRYPTO_set_dynlock_create_callback(NULL);
-	CRYPTO_set_dynlock_lock_callback(NULL);
-	CRYPTO_set_dynlock_destroy_callback(NULL);
-	CRYPTO_set_locking_callback(NULL);
-	CRYPTO_set_id_callback(NULL);
-	OPENSSL_free(lock_cs);
-	lock_cs = NULL;
+		SSL_CTX_free(ctx);
+		CRYPTO_set_dynlock_create_callback(NULL);
+		CRYPTO_set_dynlock_lock_callback(NULL);
+		CRYPTO_set_dynlock_destroy_callback(NULL);
+		CRYPTO_set_locking_callback(NULL);
+		CRYPTO_set_id_callback(NULL);
+		OPENSSL_free(lock_cs);
+		lock_cs = NULL;
 #endif
-	cs_log("HTTP Server stopped");
-	free_client(cl);
-	close(sock);
+		cs_log("HTTP Server stopped");
+		free_client(cl);
+	}
+	else
+	{
+		cs_log("HTTP Server stopped (%d worker(s) still active; skipping shared resource teardown)", remaining);
+	}
 	return NULL;
 }
 
@@ -11274,6 +11689,7 @@ void webif_client_init_lastreader(struct s_client * client, ECM_REQUEST * er, st
 void webif_init(void)
 {
 	char buf[8], fname[256];
+	webif_apply_locale();
 	snprintf(buf, 8, "%'d", 7);
 	if(strcmp(buf, "7"))
 	{
@@ -11295,6 +11711,7 @@ void webif_init(void)
 	get_config_filename(fname, sizeof(fname), "oscam.srvid2");
 	use_srvid2 = file_exists(fname);
 
+	cs_pthread_cond_init(__func__, &webif_worker_lock, &webif_worker_cond);
 	if(start_thread("http", http_server, NULL, &httpthread, 0, 1) == 0)
 	{
 		httpthread_running = 1;
@@ -11303,14 +11720,29 @@ void webif_init(void)
 
 void webif_close(void)
 {
-	if(!sock)
-		{ return; }
+	int32_t listen_sock;
+	SAFE_MUTEX_LOCK(&webif_worker_lock);
+	listen_sock = sock;
+	SAFE_MUTEX_UNLOCK(&webif_worker_lock);
 
-	shutdown(sock, 2);
-	close(sock);
+	if(listen_sock >= 0)
+		{ shutdown(listen_sock, SHUT_RDWR); }
 
 	if(httpthread_running)
-		{ SAFE_THREAD_JOIN(httpthread, NULL); }
+	{
+		SAFE_THREAD_JOIN(httpthread, NULL);
+		httpthread_running = 0;
+	}
+	else if(listen_sock >= 0)
+	{
+		SAFE_MUTEX_LOCK(&webif_worker_lock);
+		if(sock >= 0)
+		{
+			close(sock);
+			sock = -1;
+		}
+		SAFE_MUTEX_UNLOCK(&webif_worker_lock);
+	}
 }
 
 #endif
