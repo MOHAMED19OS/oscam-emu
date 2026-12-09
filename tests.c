@@ -6,6 +6,7 @@
 #include "globals.h"
 
 #include "oscam-array.h"
+#include "oscam-lock.h"
 #include "oscam-string.h"
 #include "oscam-conf-chk.h"
 #include "oscam-conf-mk.h"
@@ -1767,6 +1768,101 @@ static int run_webif_safety_tests(void)
 			}
 		}
 
+		/* 8. parse_modifiedsince (January), parseParams (valueless flags), urldecode/urlencode, xml_encode control chars */
+		{
+			char jan_hdr[] = "If-Modified-Since: Sat, 10 Jan 2026 05:00:00 GMT";
+			time_t jan_ts = parse_modifiedsince(jan_hdr);
+			if(jan_ts <= 0)
+			{
+				printf(" FAIL: parse_modifiedsince failed for January (got %lld)\n", (long long)jan_ts);
+				failures++;
+			}
+
+			char qstr[] = "flag1&key=val+1&flag2&empty=&last=ok";
+			struct uriparams p;
+			memset(&p, 0, sizeof(p));
+			parseParams(&p, qstr);
+			if(strcmp(getParam(&p, "key"), "val 1") != 0
+				|| strcmp(getParam(&p, "last"), "ok") != 0
+				|| strcmp(getParam(&p, "flag1"), "") != 0)
+			{
+				printf(" FAIL: parseParams valueless flag handling broken (key=\"%s\" last=\"%s\")\n",
+					getParam(&p, "key"), getParam(&p, "last"));
+				failures++;
+			}
+
+			char u1[] = "a%00b%ZZc%2Fd";
+			urldecode(u1);
+			if(strcmp(u1, "a%00b%ZZc/d") != 0)
+			{
+				printf(" FAIL: urldecode unexpected result \"%s\"\n", u1);
+				failures++;
+			}
+
+			struct templatevars *vars = tpl_create();
+			if(vars)
+			{
+				if(strcmp(urlencode(vars, NULL), "") != 0)
+				{
+					printf(" FAIL: urlencode(NULL) did not return empty string\n");
+					failures++;
+				}
+				const char ctrl[] = "A\x01\x07\t\n\r\x1f" "B";
+				char *xout = xml_encode(vars, ctrl);
+				if(strcmp(xout, "A\t\n&#13;B") != 0)
+				{
+					printf(" FAIL: xml_encode control-char handling got \"%s\"\n", xout);
+					failures++;
+				}
+				tpl_clear(vars);
+			}
+			else { failures++; }
+		}
+
+		/* 9. webif_check_csrf_origin() browser-header CSRF checks (Option A) */
+		{
+			/* Non-browser clients without Origin / Sec-Fetch-Site remain allowed */
+			if(!webif_check_csrf_origin("oscam.local:8888", NULL, NULL)
+				|| !webif_check_csrf_origin(NULL, NULL, NULL)
+				|| !webif_check_csrf_origin("127.0.0.1:8888", NULL, "same-origin")
+				|| !webif_check_csrf_origin("127.0.0.1:8888", NULL, "same-site")
+				|| !webif_check_csrf_origin("127.0.0.1:8888", NULL, "none"))
+			{
+				printf(" FAIL: webif_check_csrf_origin rejected valid non-cross-site request\n");
+				failures++;
+			}
+			/* Matching Origin + Host (including case, IPv6, and default ports), plus Origin: null with Sec-Fetch-Site: same-origin */
+			if(!webif_check_csrf_origin("oscam.local:8888", "http://OSCAM.LOCAL:8888", "same-origin")
+				|| !webif_check_csrf_origin("oscam.local:80", "http://oscam.local", "same-origin")
+				|| !webif_check_csrf_origin("oscam.local", "http://oscam.local:80", "same-origin")
+				|| !webif_check_csrf_origin("oscam.local:443", "https://oscam.local", "same-origin")
+				|| !webif_check_csrf_origin("[::1]:8888", "https://[::1]:8888", "same-origin")
+				|| !webif_check_csrf_origin("[::1]", "https://[::1]:443", "same-origin")
+				|| !webif_check_csrf_origin("oscam.local:8888", "null", "same-origin"))
+			{
+				printf(" FAIL: webif_check_csrf_origin rejected matching Origin/Host\n");
+				failures++;
+			}
+			/* Cross-site Sec-Fetch-Site, null Origin without same-origin, or mismatched Origin must be blocked */
+			if(webif_check_csrf_origin("oscam.local:8888", "http://oscam.local:8888", "cross-site")
+				|| webif_check_csrf_origin("oscam.local:8888", NULL, "cross-site")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", NULL)
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "none")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "same-site")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "cross-site")
+				|| webif_check_csrf_origin("oscam.local:8888", "http://evil.example:8888", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:8888", "http://oscam.local:9999", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:80", "https://oscam.local", "same-origin")
+				|| webif_check_csrf_origin(NULL, "http://oscam.local:8888", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:8888", "javascript://oscam.local:8888", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:8888", "http://oscam.local:8888/path", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:8888", "http://user@oscam.local:8888", "same-origin"))
+			{
+				printf(" FAIL: webif_check_csrf_origin allowed cross-site/invalid request\n");
+				failures++;
+			}
+		}
+
 		webif_test_remove_file(tmpdir, "T_HDR_EOF.tpl");
 		webif_test_remove_file(tmpdir, "T_HDR_SHORT.tpl");
 		webif_test_remove_file(tmpdir, "T_HDR_CHUNK.tpl");
@@ -1781,6 +1877,173 @@ static int run_webif_safety_tests(void)
 	return failures;
 }
 #endif
+
+struct rwlock_test_ctx
+{
+	CS_MUTEX_LOCK lock;
+	int32_t active_readers;
+	int32_t active_writers;
+	int32_t violations;
+	uint64_t shared_a;
+	uint64_t shared_b;
+};
+
+static void *rwlock_test_reader(void *arg)
+{
+	struct rwlock_test_ctx *ctx = (struct rwlock_test_ctx *)arg;
+	int32_t i;
+	for(i = 0; i < 400; i++)
+	{
+		cs_readlock(__func__, &ctx->lock);
+		__atomic_fetch_add(&ctx->active_readers, 1, __ATOMIC_SEQ_CST);
+		if(__atomic_load_n(&ctx->active_writers, __ATOMIC_SEQ_CST) != 0)
+			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+		if(ctx->shared_a != ctx->shared_b)
+			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+		sched_yield();
+		__atomic_fetch_sub(&ctx->active_readers, 1, __ATOMIC_SEQ_CST);
+		cs_readunlock(__func__, &ctx->lock);
+	}
+	return NULL;
+}
+
+static void *rwlock_test_writer(void *arg)
+{
+	struct rwlock_test_ctx *ctx = (struct rwlock_test_ctx *)arg;
+	int32_t i;
+	for(i = 0; i < 200; i++)
+	{
+		if(i & 1)
+			{ cs_writelock_nolog(__func__, &ctx->lock); }
+		else
+			{ cs_writelock(__func__, &ctx->lock); }
+
+		int32_t w = __atomic_add_fetch(&ctx->active_writers, 1, __ATOMIC_SEQ_CST);
+		int32_t r = __atomic_load_n(&ctx->active_readers, __ATOMIC_SEQ_CST);
+		if(w != 1 || r != 0)
+			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+
+		ctx->shared_a++;
+		sched_yield();
+		ctx->shared_b++;
+		if(ctx->shared_a != ctx->shared_b)
+			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+
+		__atomic_fetch_sub(&ctx->active_writers, 1, __ATOMIC_SEQ_CST);
+		if(i & 1)
+			{ cs_writeunlock_nolog(__func__, &ctx->lock); }
+		else
+			{ cs_writeunlock(__func__, &ctx->lock); }
+	}
+	return NULL;
+}
+
+static int32_t run_rwlock_tests(void)
+{
+	int32_t failures = 0;
+	struct rwlock_test_ctx ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	cs_lock_create(__func__, &ctx.lock, "test_rwlock", 5000);
+
+	printf("CS_MUTEX_LOCK rwlock mutual exclusion and try-lock tests\n");
+
+	// Verify try-lock semantics
+	if(cs_try_readlock(__func__, &ctx.lock) != 0) { failures++; }
+	if(cs_try_readlock(__func__, &ctx.lock) != 0) { failures++; }
+	if(cs_try_writelock(__func__, &ctx.lock) == 0) { failures++; }
+	cs_readunlock(__func__, &ctx.lock);
+	if(cs_try_writelock(__func__, &ctx.lock) == 0) { failures++; }
+	cs_readunlock(__func__, &ctx.lock);
+
+	if(cs_try_writelock(__func__, &ctx.lock) != 0) { failures++; }
+	if(cs_try_readlock(__func__, &ctx.lock) == 0) { failures++; }
+	if(cs_try_writelock(__func__, &ctx.lock) == 0) { failures++; }
+	cs_writeunlock(__func__, &ctx.lock);
+
+	// Concurrent readers + writers stress test
+	pthread_t readers[4], writers[4];
+	int32_t i;
+	for(i = 0; i < 4; i++)
+	{
+		if(pthread_create(&readers[i], NULL, rwlock_test_reader, &ctx) != 0) { failures++; }
+		if(pthread_create(&writers[i], NULL, rwlock_test_writer, &ctx) != 0) { failures++; }
+	}
+	for(i = 0; i < 4; i++)
+	{
+		pthread_join(readers[i], NULL);
+		pthread_join(writers[i], NULL);
+	}
+
+	if(ctx.violations != 0 || ctx.shared_a != 800 || ctx.shared_b != 800)
+	{
+		printf("  FAIL: violations=%d shared_a=%" PRIu64 " shared_b=%" PRIu64 "\n",
+			ctx.violations, ctx.shared_a, ctx.shared_b);
+		failures++;
+	}
+
+	cs_lock_destroy(__func__, &ctx.lock);
+	return failures;
+}
+
+static int run_mk_t_tests(void)
+{
+	int failures = 0;
+	struct s_auth acc;
+	char *s;
+
+	printf("mk_t_allowedtimeframe / mk_t_allowedprotocols leak & formatting tests\n");
+
+	memset(&acc, 0, sizeof(acc));
+	s = mk_t_allowedtimeframe(&acc);
+	if(strcmp(s, "") != 0)
+	{
+		printf("  FAIL: unset allowedtimeframe returned \"%s\"\n", s);
+		failures++;
+	}
+	free_mk_t(s);
+
+	// Set flag with empty bitmap must also free and return ""
+	acc.allowedtimeframe_set = 1;
+	s = mk_t_allowedtimeframe(&acc);
+	if(strcmp(s, "") != 0)
+	{
+		printf("  FAIL: empty-bitmap allowedtimeframe returned \"%s\"\n", s);
+		failures++;
+	}
+	free_mk_t(s);
+
+	// Unknown high bit in allowedprotocols must not leak an empty buffer
+	acc.allowedprotocols = (1 << 14);
+	s = mk_t_allowedprotocols(&acc);
+	if(strcmp(s, "") != 0)
+	{
+		printf("  FAIL: unknown-bit allowedprotocols returned \"%s\"\n", s);
+		failures++;
+	}
+	free_mk_t(s);
+
+	return failures;
+}
+
+static int run_b2i_tests(void)
+{
+	int failures = 0;
+	const uint8_t hi[] = { 0x93, 0xAB, 0xCD, 0xEF };
+	const uint8_t ff[] = { 0xFF, 0xFF, 0xFF, 0xFF };
+
+	printf("b2i unsigned byte-to-integer conversion tests\n");
+
+	if(b2i(4, NULL) != 0) { failures++; }
+	if(b2i(1, hi) != 0x93U) { failures++; }
+	if(b2i(2, hi) != 0x93ABU) { failures++; }
+	if(b2i(3, hi) != 0x93ABCDU) { failures++; }
+	if(b2i(4, hi) != 0x93ABCDEFU) { failures++; }
+	if(b2i(4, ff) != 0xFFFFFFFFU) { failures++; }
+
+	if(failures)
+		{ printf("  FAIL: b2i conversion mismatch\n"); }
+	return failures;
+}
 
 int run_all_tests(void)
 {
@@ -2036,7 +2299,10 @@ int run_all_tests(void)
 	};
 	failures += run_parser_test(&caidtab_test);
 
+	failures += run_mk_t_tests();
+	failures += run_b2i_tests();
 	failures += run_crypto_tests();
+	failures += run_rwlock_tests();
 #ifdef WEBIF
 	failures += run_webif_safety_tests();
 #endif
