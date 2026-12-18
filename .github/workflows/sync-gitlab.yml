@@ -25,7 +25,7 @@ jobs:
 
     - name: sync oscam-gitlab with upstream
       run: |
-        git remote add --track master mirror https://github.com/oscam-mirror/oscam.git
+        git remote add --track master mirror https://github.com/MOHAMED19OS/oscam.git
         git fetch mirror
         ahead=$(git rev-list mirror/master..HEAD --count)
         if [ $ahead -gt 0 ]; then
