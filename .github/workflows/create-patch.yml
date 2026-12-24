@@ -21,7 +21,7 @@ jobs:
     - name: checkout oscam-emu-patch
       uses: actions/checkout@v4
       with:
-        repository: oscam-mirror/oscam-emu-patch
+        repository: MOHAMED19OS/oscam-emu-patch
         token: ${{ secrets.ACTIONS_TOKEN }}
         path: emu
 
