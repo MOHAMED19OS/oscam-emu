@@ -24,6 +24,9 @@ jobs:
         if git merge --no-ff origin/oscam-gitlab -m "Auto-Merge branch 'oscam-gitlab'"; then
             git push --follow-tags origin
         else
-            printf "\nfiles with merge conficts:\n"
-            git diff --check
+            printf "\nfiles with merge conflicts:\n"
+            git diff --name-only --diff-filter=U
+            git diff
+            git merge --abort
+            exit 1
         fi
